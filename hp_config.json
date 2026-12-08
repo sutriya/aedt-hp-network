@@ -1,0 +1,43 @@
+{
+  "project": null,
+  "design": null,
+  "setup": "Setup1",
+  "build_only": false,
+  "initial_temperature": 350,
+
+  "convergence": {
+    "n_max_iter": 15,
+    "dT_tol": 0.5,
+    "dQ_tol": 1.0
+  },
+
+  "output": {
+    "log": "results/iter_log.csv"
+  },
+
+  "pipes": {
+    "HP1": {
+      "named_selections": {
+        "evap": "NS_EVAP_HP1",
+        "adiab": "NS_ADIAB_HP1",
+        "cond": "NS_COND_HP1"
+      },
+      "include_axial_adiabatic": true,
+      "dims": {
+        "L_evap": "300mm",
+        "L_adiab": "200mm",
+        "L_cond": "500mm",
+        "r_wall_out": "12.5mm",
+        "r_wall_in": "10.5mm",
+        "r_vapor": "9.5mm"
+      },
+      "materials": {
+        "wall_k": 385.0,
+        "k_wick_solid": 385.0,
+        "porosity": 0.6,
+        "fluid_k_constant": 0.65,
+        "fluid_k_points": [[273, 0.561], [293, 0.598], [313, 0.628], [333, 0.651], [353, 0.670], [373, 0.681]]
+      }
+    }
+  }
+}

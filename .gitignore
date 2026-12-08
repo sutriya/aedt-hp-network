@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Script outputs & logs
+hp_network.log
+.hp_write_test
+results/
+
+# Ansys AEDT temporary / result files
+*.aedtresults/
+*.aedb/
+*.lock
+*.auto
+*.aedt.batchinfo/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
