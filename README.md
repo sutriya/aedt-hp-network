@@ -197,6 +197,9 @@ To build the networks without solving, set `"build_only": true` in
 - `project`, `design`, `setup` — optional project/design selection in the
   active AEDT window (`null` uses the currently active ones) and setup name.
 - `build_only` — if `true`, builds networks and saves without solving.
+- `save_project` — if `true`, calls `ipk.save_project()` once at the end of a run
+  (default `false` to avoid AEDT `.asol_priv.semaphore` lock contention during
+  interactive sessions).
 - `initial_temperature` (K) — global first-guess working-fluid temperature
   (can also be overridden per pipe).
 - `ns_pattern` — naming pattern for auto-resolving Named Selections

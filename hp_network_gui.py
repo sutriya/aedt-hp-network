@@ -466,6 +466,20 @@ def _fmt_sci(val: Any) -> str:
         return str(val)
 
 
+def _normalize_gui_dim(raw: str, default_unit: str = "mm") -> str:
+    """Append ``default_unit`` when the user types a bare number without a unit suffix."""
+    s = raw.strip()
+    if not s:
+        return ""
+    try:
+        _mag, unit = hp._parse_str_unit(s)
+    except ValueError:
+        return s
+    if unit == "":
+        return f"{s}{default_unit}"
+    return s
+
+
 # ---------------------------------------------------------------------------
 # Main GUI Application
 # ---------------------------------------------------------------------------
@@ -604,6 +618,7 @@ class HPNetworkGUI:
         self.var_rebuild_dT_min = tk.StringVar(value="0.05")
         self.var_out_log = tk.StringVar(value="results/iter_log.csv")
         self.var_out_summary = tk.StringVar(value="results/pipes_summary.csv")
+        self.var_save_project = tk.BooleanVar(value=False)
 
         # Results banner & bottom status
         self.var_ensemble_summary = tk.StringVar(
@@ -1034,6 +1049,9 @@ class HPNetworkGUI:
         ttk.Entry(geo, textvariable=self.var_L_cond, style="PyAEDT.TEntry", width=11).grid(
             row=2, column=1, sticky="ew", padx=(4, 8), pady=2
         )
+        ttk.Label(geo, text="(default unit: mm)", style="PyAEDT.Muted.TLabel").grid(
+            row=2, column=2, columnspan=2, sticky="w", padx=(4, 0), pady=2
+        )
 
         # Dynamic shape container
         self.frm_rect_dims = ttk.Frame(geo, style="PyAEDT.TFrame")
@@ -1216,6 +1234,12 @@ class HPNetworkGUI:
             text="Placeholders: {PIPE}, {pipe}, {SEC}, {sec} (e.g. NS_{SEC}_{PIPE})",
             style="PyAEDT.Muted.TLabel",
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(
+            grp_aedt,
+            text="Auto-save AEDT project after run (off avoids .asol_priv locks)",
+            variable=self.var_save_project,
+            style="PyAEDT.TCheckbutton",
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         # Convergence Settings
         grp_conv = ttk.LabelFrame(
@@ -1547,22 +1571,22 @@ class HPNetworkGUI:
         """Collect dims, materials, include_axial from the current form fields."""
         shape = self.var_shape.get()
         dims: dict[str, Any] = {
-            "L_evap": self.var_L_evap.get().strip(),
-            "L_adiab": self.var_L_adiab.get().strip() or "0mm",
-            "L_cond": self.var_L_cond.get().strip(),
+            "L_evap": _normalize_gui_dim(self.var_L_evap.get()),
+            "L_adiab": _normalize_gui_dim(self.var_L_adiab.get()) or "0mm",
+            "L_cond": _normalize_gui_dim(self.var_L_cond.get()),
         }
         if shape == "circle":
-            dims["r_wall_out"] = self.var_r_wall_out.get().strip()
-            dims["r_wall_in"] = self.var_r_wall_in.get().strip()
-            dims["r_vapor"] = self.var_r_vapor.get().strip()
+            dims["r_wall_out"] = _normalize_gui_dim(self.var_r_wall_out.get())
+            dims["r_wall_in"] = _normalize_gui_dim(self.var_r_wall_in.get())
+            dims["r_vapor"] = _normalize_gui_dim(self.var_r_vapor.get())
         else:
-            dims["width"] = self.var_width.get().strip()
-            dims["height"] = self.var_height.get().strip()
-            rc_str = self.var_r_corner.get().strip()
+            dims["width"] = _normalize_gui_dim(self.var_width.get())
+            dims["height"] = _normalize_gui_dim(self.var_height.get())
+            rc_str = _normalize_gui_dim(self.var_r_corner.get())
             if rc_str:
                 dims["r_corner"] = rc_str
-            dims["t_wall"] = self.var_t_wall.get().strip()
-            dims["t_wick"] = self.var_t_wick.get().strip()
+            dims["t_wall"] = _normalize_gui_dim(self.var_t_wall.get())
+            dims["t_wick"] = _normalize_gui_dim(self.var_t_wick.get())
             dims["cfd_sharp_box"] = bool(self.var_cfd_sharp_box.get())
 
         def _parse_float(s: str, default: float) -> float:
@@ -1667,6 +1691,7 @@ class HPNetworkGUI:
             out = self.cfg.get("output") or {}
             self.var_out_log.set(str(out.get("log", "results/iter_log.csv")))
             self.var_out_summary.set(str(out.get("summary", "results/pipes_summary.csv")))
+            self.var_save_project.set(bool(self.cfg.get("save_project", False)))
         finally:
             self._loading_pipe = False
 
@@ -1692,6 +1717,7 @@ class HPNetworkGUI:
         out = self.cfg.setdefault("output", {})
         out["log"] = self.var_out_log.get().strip() or "results/iter_log.csv"
         out["summary"] = self.var_out_summary.get().strip() or "results/pipes_summary.csv"
+        self.cfg["save_project"] = bool(self.var_save_project.get())
 
     def sync_all_to_cfg(self) -> dict[str, Any]:
         """Commit both the active pipe editor and solver settings into ``self.cfg``."""
@@ -1733,6 +1759,7 @@ class HPNetworkGUI:
             r_kax_str = f"{_fmt_sci(s['R_wick_ax'])} K/W" if s["R_wick_ax"] is not None else "off"
             lines = [
                 f"Pipe: {self._selected_pipe}   Shape: {s['shape']}   "
+                f"L = {res.L_evap * 1e3:.1f} / {res.L_adiab * 1e3:.1f} / {res.L_cond * 1e3:.1f} mm   "
                 f"T_eval: {s['T_eval']:.1f} K ({s['T_eval'] - 273.15:.1f} °C)",
                 f"k_l = {s['k_liquid']:.4f} W/mK   |   k_eff (Zuo Eq.21) = {s['k_eff']:.4f} W/mK",
                 f"R_evap  = {_fmt_sci(s['R_evap'])} K/W   |   R_adiab = {r_adiab_str}   |   "

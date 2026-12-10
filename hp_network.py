@@ -48,6 +48,7 @@ import math
 import os
 import re
 import tempfile
+import time
 import traceback
 from typing import Callable
 
@@ -1278,6 +1279,26 @@ def discover_pipes_from_named_selections(
     return complete
 
 
+def _warn_if_stale_asol_semaphore(ipk) -> None:
+    """Log a clear warning if an orphaned .<design>.asol_priv.semaphore file exists."""
+    try:
+        if getattr(ipk, "are_there_simulations_running", False):
+            return
+        res_dir = getattr(ipk, "results_directory", None)
+        des_name = getattr(ipk, "design_name", None)
+        if not res_dir or not des_name:
+            return
+        sem_path = os.path.join(str(res_dir), f".{des_name}.asol_priv.semaphore")
+        if os.path.exists(sem_path):
+            _log(
+                f"[warn] detected stale AEDT lock file: {sem_path} — "
+                f"if AEDT warns about '{des_name}.asol_priv', close any hung solver process "
+                f"and delete this .semaphore file."
+            )
+    except Exception:
+        pass
+
+
 def run(
     cfg: dict,
     iterations: int | None = None,
@@ -1300,6 +1321,7 @@ def run(
         setup_name = setup.split(":")[0].strip()
         if build_only is None:
             build_only = bool(cfg.get("build_only", False))
+        save_project_on_finish = bool(cfg.get("save_project", False))
 
         active_pipes, disabled_pipes = normalize_pipe_configs(cfg)
 
@@ -1312,6 +1334,7 @@ def run(
         )
         try:
             _log(f"[attach] connected to project={ipk.project_name!r} design={ipk.design_name!r}")
+            _warn_if_stale_asol_semaphore(ipk)
 
             for hp_name in disabled_pipes:
                 if _delete_boundary_by_name(ipk, hp_name):
@@ -1320,7 +1343,9 @@ def run(
                     _log(f"  [skip] {hp_name}: disabled in config")
 
             if not active_pipes:
-                ipk.save_project()
+                if save_project_on_finish:
+                    time.sleep(1.0)
+                    ipk.save_project()
                 _log("[done] no enabled pipes in config; nothing to build or solve.")
                 return []
 
@@ -1361,9 +1386,10 @@ def run(
                     f"P_real={r['P_real'] * 1e3:.2f} mm (CAD={r['P_cad'] * 1e3:.2f} mm)"
                 )
 
-            ipk.save_project()
-
             if build_only:
+                if save_project_on_finish:
+                    time.sleep(1.0)
+                    ipk.save_project()
                 _log("[build-only] networks created; not solving. Exiting.")
                 return []
 
@@ -1477,7 +1503,6 @@ def run(
 
                 if measured_count == 0:
                     _log("[warn] could not read face temperatures for any pipe; stopping without convergence.")
-                    ipk.save_project()
                     break
 
                 if all_measured_converged:
@@ -1488,35 +1513,50 @@ def run(
                         )
                     else:
                         _log(f"[iter] all {measured_count} active pipe(s) converged; keeping solved networks intact.")
-                    ipk.save_project()
                     break
 
                 if it == n_iter:
                     _log(f"[iter] reached max iterations ({n_iter}); keeping last solved networks.")
-                    ipk.save_project()
                     break
 
                 # Selective rebuild: update only pipes whose evaluation temperature moved >= rebuild_dT_min
-                rebuilt: list[str] = []
-                unchanged: list[str] = []
-                for hp_name, t_next in next_eval_temps.items():
-                    if abs(t_next - built_temps[hp_name]) >= rebuild_dT_min:
+                to_rebuild = [
+                    (hp_name, t_next)
+                    for hp_name, t_next in next_eval_temps.items()
+                    if abs(t_next - built_temps[hp_name]) >= rebuild_dT_min
+                ]
+                unchanged = [
+                    hp_name
+                    for hp_name, t_next in next_eval_temps.items()
+                    if abs(t_next - built_temps[hp_name]) < rebuild_dT_min
+                ]
+
+                if not to_rebuild and it > 1:
+                    # The CFD solve just completed with resistances already at T_vapor within dT_tol;
+                    # mark stationary measured pipes as converged so summary & GUI reflect reality.
+                    for hp_name in active_pipes:
+                        st = prev_state.get(hp_name)
+                        if st and st.get("measured") and abs(float(st["T_vapor"]) - built_temps[hp_name]) < dT_tol:
+                            st["converged"] = True
+                            for row in reversed(log_rows):
+                                if row["iter"] == it and row["pipe"] == hp_name:
+                                    row["converged"] = True
+                                    break
+                    _log("[iter] resistance updates below rebuild_dT_min for all pipes; keeping solved networks.")
+                    break
+
+                if to_rebuild:
+                    # Brief settle pause so Windows post-processor/solver handles release .asol_priv
+                    time.sleep(0.3)
+                    rebuilt: list[str] = []
+                    for hp_name, t_next in to_rebuild:
                         _delete_boundary_by_name(ipk, hp_name)
                         net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
                         net.create()
                         built_temps[hp_name] = t_next
                         rebuilt.append(hp_name)
-                    else:
-                        unchanged.append(hp_name)
-
-                if not rebuilt and it > 1:
-                    _log("[iter] resistance updates below rebuild_dT_min for all pipes; keeping solved networks.")
-                    ipk.save_project()
-                    break
-                if rebuilt:
                     skip_note = f" (skipped unchanged: {unchanged})" if unchanged else ""
                     _log(f"  [rebuild] updated networks: {rebuilt}{skip_note}")
-                ipk.save_project()
 
             # --- Final ensemble summary --------------------------------------
             summary_rows: list[dict] = []
@@ -1580,6 +1620,9 @@ def run(
             out_cfg = cfg.get("output", {})
             log_csv(_resolve_out_path(out_cfg.get("log", "results/iter_log.csv"), write_dir), log_rows)
             log_csv(_resolve_out_path(out_cfg.get("summary", "results/pipes_summary.csv"), write_dir), summary_rows)
+            if save_project_on_finish:
+                time.sleep(1.0)
+                ipk.save_project()
             _log("[done] networks configured and iterated.")
             return summary_rows
         finally:
