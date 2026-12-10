@@ -49,6 +49,7 @@ import os
 import re
 import tempfile
 import traceback
+from typing import Callable
 
 # NOTE: PyAEDT is imported lazily inside run() so the pure math/config helpers
 # can be imported and unit-tested without a live AEDT install.
@@ -81,16 +82,22 @@ def _resolve_write_dir() -> str:
 
 
 _LOG_FILE = os.path.join(_resolve_write_dir(), "hp_network.log")
+_LOG_CALLBACK: Callable[[str], None] | None = None
 
 
 def _log(msg: str) -> None:
-    """Print to stdout and append to the log file (AEDT may swallow prints)."""
+    """Print to stdout, append to the log file, and forward to GUI callback if set."""
     print(msg, flush=True)
     try:
         with open(_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {msg}\n")
     except Exception as exc:
         print(f"[hp_network] WARNING: could not write log '{_LOG_FILE}': {exc}", flush=True)
+    if _LOG_CALLBACK is not None:
+        try:
+            _LOG_CALLBACK(msg)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1164,24 +1171,14 @@ def _resolve_out_path(path_str: str, base_dir: str) -> str:
     return path_str if os.path.isabs(path_str) else os.path.join(base_dir, path_str)
 
 
-def run(cfg: dict, iterations: int | None = None, build_only: bool | None = None) -> None:
-    from ansys.aedt.core import Icepak  # lazy: fail visibly inside run(), not at import
+def inspect_active_design(project: str | None = None, design: str | None = None) -> dict:
+    """Query the active AEDT Icepak design for setups and Named Selections.
 
-    write_dir = _resolve_write_dir()
-    global _LOG_FILE
-    _LOG_FILE = os.path.join(write_dir, "hp_network.log")
-    _log(f"[attach] log file: {_LOG_FILE}")
+    Connects via a short-lived attached PyAEDT handle and releases it in
+    ``finally`` without closing any projects or the AEDT window.
+    """
+    from ansys.aedt.core import Icepak
 
-    project = cfg.get("project")
-    design = cfg.get("design")
-    setup = cfg.get("setup", "Setup1")
-    setup_name = setup.split(":")[0].strip()
-    if build_only is None:
-        build_only = bool(cfg.get("build_only", False))
-
-    active_pipes, disabled_pipes = normalize_pipe_configs(cfg)
-
-    _log("[attach] connecting to the active Icepak design ...")
     ipk = Icepak(
         project=project,
         design=design,
@@ -1189,275 +1186,407 @@ def run(cfg: dict, iterations: int | None = None, build_only: bool | None = None
         close_on_exit=False,
     )
     try:
-        _log(f"[attach] connected to project={ipk.project_name!r} design={ipk.design_name!r}")
+        proj_name = getattr(ipk, "project_name", None) or ""
+        des_name = getattr(ipk, "design_name", None) or ""
+        setups = [str(s) for s in (getattr(ipk, "setup_names", None) or []) if s]
 
-        for hp_name in disabled_pipes:
-            if _delete_boundary_by_name(ipk, hp_name):
-                _log(f"  [skip] {hp_name}: disabled in config; removed existing network")
-            else:
-                _log(f"  [skip] {hp_name}: disabled in config")
+        ns_names: set[str] = set()
+        get_ns = getattr(ipk.modeler, "get_named_selections", None)
+        if callable(get_ns):
+            try:
+                for n in get_ns() or []:
+                    if n:
+                        ns_names.add(str(n))
+            except Exception:
+                pass
+        oeditor = getattr(ipk, "oeditor", None) or getattr(ipk.modeler, "oeditor", None)
+        if oeditor is not None:
+            get_all = getattr(oeditor, "GetAllNamedSelections", None)
+            if callable(get_all):
+                try:
+                    for n in get_all() or []:
+                        if n:
+                            ns_names.add(str(n))
+                except Exception:
+                    pass
+        try:
+            for sel in getattr(ipk.modeler, "user_lists", None) or []:
+                name = getattr(sel, "name", None)
+                if name:
+                    ns_names.add(str(name))
+        except Exception:
+            pass
 
-        if not active_pipes:
-            ipk.save_project()
-            _log("[done] no enabled pipes in config; nothing to build or solve.")
-            return
-
-        res_models = {hp_name: HeatPipeResistance(pcfg) for hp_name, pcfg in active_pipes.items()}
-        claimed_faces: dict[int, str] = {}
-        pipe_faces: dict[str, dict[str, dict[int, float]]] = {}
-        clean_ns_map: dict[str, dict[str, str | None]] = {}
-        for hp_name, pcfg in active_pipes.items():
-            sec_areas, c_ns = resolve_pipe_geometry(
-                ipk,
-                hp_name,
-                pcfg,
-                res=res_models[hp_name],
-                claimed_faces=claimed_faces,
-            )
-            pipe_faces[hp_name] = sec_areas
-            clean_ns_map[hp_name] = c_ns
-
-        built_temps: dict[str, float] = {
-            hp_name: float(pcfg["initial_temperature"])
-            for hp_name, pcfg in active_pipes.items()
+        return {
+            "project": proj_name,
+            "design": des_name,
+            "setups": setups,
+            "named_selections": sorted(ns_names),
         }
+    finally:
+        ipk.release_desktop(close_projects=False, close_desktop=False)
 
-        _log(f"[build] configuring {len(active_pipes)} active network(s) with initial resistances")
-        for hp_name in active_pipes:
-            t_init = built_temps[hp_name]
-            if _delete_boundary_by_name(ipk, hp_name):
-                _log(f"  [build] removed stale network '{hp_name}' before rebuilding")
-            net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_init)
-            net.create()
-            r = res_models[hp_name].summary(t_init)
-            r_wax_str = f"{r['R_wall_ax']:.2f} K/W" if r["R_wall_ax"] is not None else "off"
-            r_kax_str = f"{r['R_wick_ax']:.1f} K/W" if r["R_wick_ax"] is not None else "off"
-            _log(
-                f"  {hp_name} ({r['shape']}, T0={t_init:.1f} K): "
-                f"R_evap={r['R_evap']:.3e} K/W, R_cond={r['R_cond']:.3e} K/W, "
-                f"R_wall_ax={r_wax_str}, R_wick_ax={r_kax_str}, "
-                f"P_real={r['P_real'] * 1e3:.2f} mm (CAD={r['P_cad'] * 1e3:.2f} mm)"
-            )
 
-        ipk.save_project()
+def discover_pipes_from_named_selections(
+    ns_names: list[str],
+    ns_pattern: str = "NS_{SEC}_{PIPE}",
+) -> dict[str, dict[str, str]]:
+    """Auto-discover pipes and their section Named Selections matching ``ns_pattern``.
 
-        if build_only:
-            _log("[build-only] networks created; not solving. Exiting.")
-            return
+    Supports ``{SEC}``/``{sec}`` and ``{PIPE}``/``{pipe}`` placeholders. Only
+    pipes that have at least both ``evap`` and ``cond`` selections are returned,
+    ordered naturally (e.g. ``HP1, HP2, ..., HP10``).
+    """
+    tokens = re.split(r"(\{SEC\}|\{sec\}|\{PIPE\}|\{pipe\})", ns_pattern)
+    regex_parts: list[str] = ["^"]
+    has_sec = False
+    has_pipe = False
+    for tok in tokens:
+        if tok in ("{SEC}", "{sec}"):
+            regex_parts.append(r"(?P<sec>evap|adiab|cond)")
+            has_sec = True
+        elif tok in ("{PIPE}", "{pipe}"):
+            regex_parts.append(r"(?P<pipe>[A-Za-z0-9_.-]+)")
+            has_pipe = True
+        else:
+            regex_parts.append(re.escape(tok))
+    regex_parts.append("$")
+    if not (has_sec and has_pipe):
+        return {}
 
-        # --- iteration loop --------------------------------------------------
-        conv = cfg.get("convergence", {})
-        n_iter = int(iterations if iterations is not None else conv.get("n_max_iter", 10))
-        dT_tol = float(conv.get("dT_tol", 0.5))
-        dQ_tol = float(conv.get("dQ_tol", 1.0))
-        relaxation = float(conv.get("relaxation", 1.0))
-        if not (0.0 < relaxation <= 1.0):
-            raise ValueError(f"convergence.relaxation must be in (0, 1], got {relaxation}")
-        rebuild_dT_min = float(conv.get("rebuild_dT_min", 0.05))
-        if rebuild_dT_min < 0.0:
-            raise ValueError(f"convergence.rebuild_dT_min must be >= 0, got {rebuild_dT_min}")
+    rx = re.compile("".join(regex_parts), re.IGNORECASE)
+    found: dict[str, dict[str, str]] = {}
+    canonical_key: dict[str, str] = {}
 
-        log_rows: list[dict] = []
-        prev_state: dict[str, dict] = {}
-        for it in range(1, n_iter + 1):
-            _log(f"[iter {it}/{n_iter}] solving {setup_name}")
-            ipk.analyze_setup(setup_name)
+    for ns in ns_names:
+        m = rx.match(str(ns).strip())
+        if not m:
+            continue
+        sec = m.group("sec").lower()
+        pipe_raw = m.group("pipe")
+        pipe_key = canonical_key.setdefault(pipe_raw.lower(), pipe_raw)
+        found.setdefault(pipe_key, {})[sec] = str(ns)
 
-            temps = read_section_temps(ipk, pipe_faces, setup, clean_ns_map=clean_ns_map)
+    def _nat_key(name: str):
+        return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
 
-            measured_count = 0
-            all_measured_converged = True
-            next_eval_temps: dict[str, float] = {}
+    complete = {
+        pipe: found[pipe]
+        for pipe in sorted(found, key=_nat_key)
+        if "evap" in found[pipe] and "cond" in found[pipe]
+    }
+    return complete
 
-            for hp_name in active_pipes:
-                sec_t = temps.get(hp_name, {})
-                t_e = sec_t.get("T_evap")
-                t_a = sec_t.get("T_adiab")
-                t_c = sec_t.get("T_cond")
-                res = res_models[hp_name]
-                t_ref = built_temps[hp_name]
-                state = compute_pipe_state(sec_t, pipe_faces[hp_name], res, t_ref)
 
-                t_vapor = state["T_vapor"]
-                q_evap = state["Q_evap"]
-                q_adiab = state["Q_adiab"]
-                q_cond = state["Q_cond"]
-                measured = state["measured"]
+def run(
+    cfg: dict,
+    iterations: int | None = None,
+    build_only: bool | None = None,
+    log_callback: Callable[[str], None] | None = None,
+) -> list[dict]:
+    from ansys.aedt.core import Icepak  # lazy: fail visibly inside run(), not at import
 
-                prev = prev_state.get(hp_name)
-                if not measured:
-                    dT_val: float | None = None
-                    dQ_val: float | None = None
-                    pipe_converged = False
-                    t_next = t_ref
+    global _LOG_FILE, _LOG_CALLBACK
+    prev_cb = _LOG_CALLBACK
+    _LOG_CALLBACK = log_callback
+    try:
+        write_dir = _resolve_write_dir()
+        _LOG_FILE = os.path.join(write_dir, "hp_network.log")
+        _log(f"[attach] log file: {_LOG_FILE}")
+
+        project = cfg.get("project")
+        design = cfg.get("design")
+        setup = cfg.get("setup", "Setup1")
+        setup_name = setup.split(":")[0].strip()
+        if build_only is None:
+            build_only = bool(cfg.get("build_only", False))
+
+        active_pipes, disabled_pipes = normalize_pipe_configs(cfg)
+
+        _log("[attach] connecting to the active Icepak design ...")
+        ipk = Icepak(
+            project=project,
+            design=design,
+            new_desktop=False,
+            close_on_exit=False,
+        )
+        try:
+            _log(f"[attach] connected to project={ipk.project_name!r} design={ipk.design_name!r}")
+
+            for hp_name in disabled_pipes:
+                if _delete_boundary_by_name(ipk, hp_name):
+                    _log(f"  [skip] {hp_name}: disabled in config; removed existing network")
                 else:
-                    measured_count += 1
-                    if prev is not None and prev.get("measured"):
-                        dT_val = abs(t_vapor - prev["T_vapor"])
-                        dQ_val = max(abs(q_evap - prev["Q_evap"]), abs(q_cond - prev["Q_cond"]))
-                        pipe_converged = (dT_val < dT_tol) and (dQ_val < dQ_tol)
-                        t_base = prev["T_eval_next"]
-                    else:
-                        dT_val = abs(t_vapor - t_ref)
-                        dQ_val = None
+                    _log(f"  [skip] {hp_name}: disabled in config")
+
+            if not active_pipes:
+                ipk.save_project()
+                _log("[done] no enabled pipes in config; nothing to build or solve.")
+                return []
+
+            res_models = {hp_name: HeatPipeResistance(pcfg) for hp_name, pcfg in active_pipes.items()}
+            claimed_faces: dict[int, str] = {}
+            pipe_faces: dict[str, dict[str, dict[int, float]]] = {}
+            clean_ns_map: dict[str, dict[str, str | None]] = {}
+            for hp_name, pcfg in active_pipes.items():
+                sec_areas, c_ns = resolve_pipe_geometry(
+                    ipk,
+                    hp_name,
+                    pcfg,
+                    res=res_models[hp_name],
+                    claimed_faces=claimed_faces,
+                )
+                pipe_faces[hp_name] = sec_areas
+                clean_ns_map[hp_name] = c_ns
+
+            built_temps: dict[str, float] = {
+                hp_name: float(pcfg["initial_temperature"])
+                for hp_name, pcfg in active_pipes.items()
+            }
+
+            _log(f"[build] configuring {len(active_pipes)} active network(s) with initial resistances")
+            for hp_name in active_pipes:
+                t_init = built_temps[hp_name]
+                if _delete_boundary_by_name(ipk, hp_name):
+                    _log(f"  [build] removed stale network '{hp_name}' before rebuilding")
+                net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_init)
+                net.create()
+                r = res_models[hp_name].summary(t_init)
+                r_wax_str = f"{r['R_wall_ax']:.2f} K/W" if r["R_wall_ax"] is not None else "off"
+                r_kax_str = f"{r['R_wick_ax']:.1f} K/W" if r["R_wick_ax"] is not None else "off"
+                _log(
+                    f"  {hp_name} ({r['shape']}, T0={t_init:.1f} K): "
+                    f"R_evap={r['R_evap']:.3e} K/W, R_cond={r['R_cond']:.3e} K/W, "
+                    f"R_wall_ax={r_wax_str}, R_wick_ax={r_kax_str}, "
+                    f"P_real={r['P_real'] * 1e3:.2f} mm (CAD={r['P_cad'] * 1e3:.2f} mm)"
+                )
+
+            ipk.save_project()
+
+            if build_only:
+                _log("[build-only] networks created; not solving. Exiting.")
+                return []
+
+            # --- iteration loop ----------------------------------------------
+            conv = cfg.get("convergence", {})
+            n_iter = int(iterations if iterations is not None else conv.get("n_max_iter", 10))
+            dT_tol = float(conv.get("dT_tol", 0.5))
+            dQ_tol = float(conv.get("dQ_tol", 1.0))
+            relaxation = float(conv.get("relaxation", 1.0))
+            if not (0.0 < relaxation <= 1.0):
+                raise ValueError(f"convergence.relaxation must be in (0, 1], got {relaxation}")
+            rebuild_dT_min = float(conv.get("rebuild_dT_min", 0.05))
+            if rebuild_dT_min < 0.0:
+                raise ValueError(f"convergence.rebuild_dT_min must be >= 0, got {rebuild_dT_min}")
+
+            log_rows: list[dict] = []
+            prev_state: dict[str, dict] = {}
+            for it in range(1, n_iter + 1):
+                _log(f"[iter {it}/{n_iter}] solving {setup_name}")
+                ipk.analyze_setup(setup_name)
+
+                temps = read_section_temps(ipk, pipe_faces, setup, clean_ns_map=clean_ns_map)
+
+                measured_count = 0
+                all_measured_converged = True
+                next_eval_temps: dict[str, float] = {}
+
+                for hp_name in active_pipes:
+                    sec_t = temps.get(hp_name, {})
+                    t_e = sec_t.get("T_evap")
+                    t_a = sec_t.get("T_adiab")
+                    t_c = sec_t.get("T_cond")
+                    res = res_models[hp_name]
+                    t_ref = built_temps[hp_name]
+                    state = compute_pipe_state(sec_t, pipe_faces[hp_name], res, t_ref)
+
+                    t_vapor = state["T_vapor"]
+                    q_evap = state["Q_evap"]
+                    q_adiab = state["Q_adiab"]
+                    q_cond = state["Q_cond"]
+                    measured = state["measured"]
+
+                    prev = prev_state.get(hp_name)
+                    if not measured:
+                        dT_val: float | None = None
+                        dQ_val: float | None = None
                         pipe_converged = False
-                        t_base = t_ref
-                    all_measured_converged = all_measured_converged and pipe_converged
-                    t_next = relaxation * t_vapor + (1.0 - relaxation) * t_base
-                    next_eval_temps[hp_name] = t_next
+                        t_next = t_ref
+                    else:
+                        measured_count += 1
+                        if prev is not None and prev.get("measured"):
+                            dT_val = abs(t_vapor - prev["T_vapor"])
+                            dQ_val = max(abs(q_evap - prev["Q_evap"]), abs(q_cond - prev["Q_cond"]))
+                            pipe_converged = (dT_val < dT_tol) and (dQ_val < dQ_tol)
+                            t_base = prev["T_eval_next"]
+                        else:
+                            dT_val = abs(t_vapor - t_ref)
+                            dQ_val = None
+                            pipe_converged = False
+                            t_base = t_ref
+                        all_measured_converged = all_measured_converged and pipe_converged
+                        t_next = relaxation * t_vapor + (1.0 - relaxation) * t_base
+                        next_eval_temps[hp_name] = t_next
 
-                prev_state[hp_name] = {
-                    "T_evap": t_e,
-                    "T_adiab": t_a,
-                    "T_cond": t_c,
-                    "T_vapor": t_vapor,
-                    "Q_evap": q_evap,
-                    "Q_adiab": q_adiab,
-                    "Q_cond": q_cond,
-                    "T_eval_next": t_next,
-                    "measured": measured,
-                    "converged": pipe_converged,
-                }
-
-                r = res.summary(t_vapor)
-                log_rows.append(
-                    {
-                        "iter": it,
-                        "pipe": hp_name,
+                    prev_state[hp_name] = {
+                        "T_evap": t_e,
+                        "T_adiab": t_a,
+                        "T_cond": t_c,
+                        "T_vapor": t_vapor,
+                        "Q_evap": q_evap,
+                        "Q_adiab": q_adiab,
+                        "Q_cond": q_cond,
+                        "T_eval_next": t_next,
                         "measured": measured,
                         "converged": pipe_converged,
-                        "T_evap_K": t_e,
-                        "T_adiab_K": t_a,
-                        "T_cond_K": t_c,
-                        "T_vapor_K": t_vapor,
-                        "T_vapor_C": t_vapor - 273.15,
-                        "Q_evap_W": q_evap,
-                        "Q_adiab_W": q_adiab,
-                        "Q_cond_W": q_cond,
+                    }
+
+                    r = res.summary(t_vapor)
+                    log_rows.append(
+                        {
+                            "iter": it,
+                            "pipe": hp_name,
+                            "measured": measured,
+                            "converged": pipe_converged,
+                            "T_evap_K": t_e,
+                            "T_adiab_K": t_a,
+                            "T_cond_K": t_c,
+                            "T_vapor_K": t_vapor,
+                            "T_vapor_C": t_vapor - 273.15,
+                            "Q_evap_W": q_evap,
+                            "Q_adiab_W": q_adiab,
+                            "Q_cond_W": q_cond,
+                            "R_evap_KW": r["R_evap"],
+                            "R_cond_KW": r["R_cond"],
+                            "k_eff": r["k_eff"],
+                            "dT_K": dT_val,
+                            "dQ_W": dQ_val,
+                        }
+                    )
+
+                    t_e_str = f"{t_e:.2f} K" if t_e is not None else "N/A"
+                    t_a_str = f"{t_a:.2f} K" if t_a is not None else "N/A"
+                    t_c_str = f"{t_c:.2f} K" if t_c is not None else "N/A"
+                    dt_str = f"{dT_val:.3f}" if dT_val is not None else "-"
+                    dq_str = f"{dQ_val:.3f}" if dQ_val is not None else "-"
+                    _log(
+                        f"  {hp_name}: T_evap={t_e_str}, T_adiab={t_a_str}, T_cond={t_c_str}, "
+                        f"T_vapor={t_vapor:.2f} K, Q_evap={q_evap:.2f} W, Q_adiab={q_adiab:+.2f} W, "
+                        f"Q_cond={q_cond:.2f} W (dT={dt_str}, dQ={dq_str})"
+                    )
+
+                if measured_count == 0:
+                    _log("[warn] could not read face temperatures for any pipe; stopping without convergence.")
+                    ipk.save_project()
+                    break
+
+                if all_measured_converged:
+                    if measured_count < len(active_pipes):
+                        _log(
+                            f"[warn] {len(active_pipes) - measured_count} pipe(s) could not be measured; "
+                            f"all {measured_count} measured pipe(s) converged."
+                        )
+                    else:
+                        _log(f"[iter] all {measured_count} active pipe(s) converged; keeping solved networks intact.")
+                    ipk.save_project()
+                    break
+
+                if it == n_iter:
+                    _log(f"[iter] reached max iterations ({n_iter}); keeping last solved networks.")
+                    ipk.save_project()
+                    break
+
+                # Selective rebuild: update only pipes whose evaluation temperature moved >= rebuild_dT_min
+                rebuilt: list[str] = []
+                unchanged: list[str] = []
+                for hp_name, t_next in next_eval_temps.items():
+                    if abs(t_next - built_temps[hp_name]) >= rebuild_dT_min:
+                        _delete_boundary_by_name(ipk, hp_name)
+                        net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
+                        net.create()
+                        built_temps[hp_name] = t_next
+                        rebuilt.append(hp_name)
+                    else:
+                        unchanged.append(hp_name)
+
+                if not rebuilt and it > 1:
+                    _log("[iter] resistance updates below rebuild_dT_min for all pipes; keeping solved networks.")
+                    ipk.save_project()
+                    break
+                if rebuilt:
+                    skip_note = f" (skipped unchanged: {unchanged})" if unchanged else ""
+                    _log(f"  [rebuild] updated networks: {rebuilt}{skip_note}")
+                ipk.save_project()
+
+            # --- Final ensemble summary --------------------------------------
+            summary_rows: list[dict] = []
+            tot_qe = tot_qa = tot_qc = 0.0
+            n_conv = 0
+            for hp_name in active_pipes:
+                st = prev_state.get(hp_name, {})
+                measured = bool(st.get("measured", False))
+                converged = bool(st.get("converged", False))
+                if converged:
+                    n_conv += 1
+                t_e = st.get("T_evap")
+                t_a = st.get("T_adiab")
+                t_c = st.get("T_cond")
+                t_v = float(st.get("T_vapor", built_temps[hp_name]))
+                qe = float(st.get("Q_evap", 0.0))
+                qa = float(st.get("Q_adiab", 0.0))
+                qc = float(st.get("Q_cond", 0.0))
+                if measured:
+                    tot_qe += qe
+                    tot_qa += qa
+                    tot_qc += qc
+                reverse_flow = bool(measured and qe < -1e-6)
+                if reverse_flow:
+                    _log(f"[warn] {hp_name}: reverse heat flow detected (Q_evap={qe:.2f} W < 0, T_cond > T_evap)")
+                r_eff = (
+                    (t_e - t_c) / qe
+                    if (measured and t_e is not None and t_c is not None and abs(qe) > 1e-9)
+                    else None
+                )
+                r = res_models[hp_name].summary(t_v)
+                summary_rows.append(
+                    {
+                        "pipe": hp_name,
+                        "shape": r["shape"],
+                        "measured": measured,
+                        "converged": converged,
+                        "reverse_flow": reverse_flow,
+                        "T_evap_C": (t_e - 273.15) if t_e is not None else None,
+                        "T_adiab_C": (t_a - 273.15) if t_a is not None else None,
+                        "T_cond_C": (t_c - 273.15) if t_c is not None else None,
+                        "T_vapor_C": t_v - 273.15,
+                        "T_vapor_K": t_v,
+                        "Q_evap_W": qe,
+                        "Q_adiab_W": qa,
+                        "Q_cond_W": qc,
+                        "R_eff_KW": r_eff,
                         "R_evap_KW": r["R_evap"],
                         "R_cond_KW": r["R_cond"],
+                        "R_wall_ax_KW": r["R_wall_ax"],
+                        "R_wick_ax_KW": r["R_wick_ax"],
                         "k_eff": r["k_eff"],
-                        "dT_K": dT_val,
-                        "dQ_W": dQ_val,
                     }
                 )
 
-                t_e_str = f"{t_e:.2f} K" if t_e is not None else "N/A"
-                t_a_str = f"{t_a:.2f} K" if t_a is not None else "N/A"
-                t_c_str = f"{t_c:.2f} K" if t_c is not None else "N/A"
-                dt_str = f"{dT_val:.3f}" if dT_val is not None else "-"
-                dq_str = f"{dQ_val:.3f}" if dQ_val is not None else "-"
-                _log(
-                    f"  {hp_name}: T_evap={t_e_str}, T_adiab={t_a_str}, T_cond={t_c_str}, "
-                    f"T_vapor={t_vapor:.2f} K, Q_evap={q_evap:.2f} W, Q_adiab={q_adiab:+.2f} W, "
-                    f"Q_cond={q_cond:.2f} W (dT={dt_str}, dQ={dq_str})"
-                )
-
-            if measured_count == 0:
-                _log("[warn] could not read face temperatures for any pipe; stopping without convergence.")
-                ipk.save_project()
-                break
-
-            if all_measured_converged:
-                if measured_count < len(active_pipes):
-                    _log(
-                        f"[warn] {len(active_pipes) - measured_count} pipe(s) could not be measured; "
-                        f"all {measured_count} measured pipe(s) converged."
-                    )
-                else:
-                    _log(f"[iter] all {measured_count} active pipe(s) converged; keeping solved networks intact.")
-                ipk.save_project()
-                break
-
-            if it == n_iter:
-                _log(f"[iter] reached max iterations ({n_iter}); keeping last solved networks.")
-                ipk.save_project()
-                break
-
-            # Selective rebuild: update only pipes whose evaluation temperature moved >= rebuild_dT_min
-            rebuilt: list[str] = []
-            unchanged: list[str] = []
-            for hp_name, t_next in next_eval_temps.items():
-                if abs(t_next - built_temps[hp_name]) >= rebuild_dT_min:
-                    _delete_boundary_by_name(ipk, hp_name)
-                    net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
-                    net.create()
-                    built_temps[hp_name] = t_next
-                    rebuilt.append(hp_name)
-                else:
-                    unchanged.append(hp_name)
-
-            if not rebuilt and it > 1:
-                _log("[iter] resistance updates below rebuild_dT_min for all pipes; keeping solved networks.")
-                ipk.save_project()
-                break
-            if rebuilt:
-                skip_note = f" (skipped unchanged: {unchanged})" if unchanged else ""
-                _log(f"  [rebuild] updated networks: {rebuilt}{skip_note}")
-            ipk.save_project()
-
-        # --- Final ensemble summary ------------------------------------------
-        summary_rows: list[dict] = []
-        tot_qe = tot_qa = tot_qc = 0.0
-        n_conv = 0
-        for hp_name in active_pipes:
-            st = prev_state.get(hp_name, {})
-            measured = bool(st.get("measured", False))
-            converged = bool(st.get("converged", False))
-            if converged:
-                n_conv += 1
-            t_e = st.get("T_evap")
-            t_a = st.get("T_adiab")
-            t_c = st.get("T_cond")
-            t_v = float(st.get("T_vapor", built_temps[hp_name]))
-            qe = float(st.get("Q_evap", 0.0))
-            qa = float(st.get("Q_adiab", 0.0))
-            qc = float(st.get("Q_cond", 0.0))
-            if measured:
-                tot_qe += qe
-                tot_qa += qa
-                tot_qc += qc
-            reverse_flow = bool(measured and qe < -1e-6)
-            if reverse_flow:
-                _log(f"[warn] {hp_name}: reverse heat flow detected (Q_evap={qe:.2f} W < 0, T_cond > T_evap)")
-            r_eff = ((t_e - t_c) / qe) if (measured and t_e is not None and t_c is not None and abs(qe) > 1e-9) else None
-            r = res_models[hp_name].summary(t_v)
-            summary_rows.append(
-                {
-                    "pipe": hp_name,
-                    "shape": r["shape"],
-                    "measured": measured,
-                    "converged": converged,
-                    "reverse_flow": reverse_flow,
-                    "T_evap_C": (t_e - 273.15) if t_e is not None else None,
-                    "T_adiab_C": (t_a - 273.15) if t_a is not None else None,
-                    "T_cond_C": (t_c - 273.15) if t_c is not None else None,
-                    "T_vapor_C": t_v - 273.15,
-                    "T_vapor_K": t_v,
-                    "Q_evap_W": qe,
-                    "Q_adiab_W": qa,
-                    "Q_cond_W": qc,
-                    "R_eff_KW": r_eff,
-                    "R_evap_KW": r["R_evap"],
-                    "R_cond_KW": r["R_cond"],
-                    "R_wall_ax_KW": r["R_wall_ax"],
-                    "R_wick_ax_KW": r["R_wick_ax"],
-                    "k_eff": r["k_eff"],
-                }
+            _log(
+                f"[summary] pipes={len(active_pipes)} (converged={n_conv}/{len(active_pipes)}), "
+                f"total Q_evap={tot_qe:.2f} W, Q_adiab={tot_qa:+.2f} W, Q_cond={tot_qc:.2f} W"
             )
 
-        _log(
-            f"[summary] pipes={len(active_pipes)} (converged={n_conv}/{len(active_pipes)}), "
-            f"total Q_evap={tot_qe:.2f} W, Q_adiab={tot_qa:+.2f} W, Q_cond={tot_qc:.2f} W"
-        )
-
-        out_cfg = cfg.get("output", {})
-        log_csv(_resolve_out_path(out_cfg.get("log", "results/iter_log.csv"), write_dir), log_rows)
-        log_csv(_resolve_out_path(out_cfg.get("summary", "results/pipes_summary.csv"), write_dir), summary_rows)
-        _log("[done] networks configured and iterated.")
+            out_cfg = cfg.get("output", {})
+            log_csv(_resolve_out_path(out_cfg.get("log", "results/iter_log.csv"), write_dir), log_rows)
+            log_csv(_resolve_out_path(out_cfg.get("summary", "results/pipes_summary.csv"), write_dir), summary_rows)
+            _log("[done] networks configured and iterated.")
+            return summary_rows
+        finally:
+            # Release PyAEDT gRPC handle without closing the user's projects or AEDT window.
+            ipk.release_desktop(close_projects=False, close_desktop=False)
     finally:
-        # Release PyAEDT gRPC handle without closing the user's projects or AEDT window.
-        ipk.release_desktop(close_projects=False, close_desktop=False)
+        _LOG_CALLBACK = prev_cb
 
 
 def _run_as_entry_script() -> bool:

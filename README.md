@@ -141,7 +141,45 @@ Shared pipe templates live under `presets` (and/or `defaults`). Each entry in
 - Circular pipes continue to work identically via `r_wall_out`, `r_wall_in`,
   `r_vapor`.
 
-## Running inside AEDT
+## GUI Toolkit (`hp_network_gui.py`)
+
+`hp_network_gui.py` provides a native Ansys-themed desktop interface built with
+Python's standard `tkinter`/`ttk` and PyAEDT's `ExtensionTheme` (light/dark
+toggle, no extra pip packages required).
+
+### Launching inside AEDT
+
+- **One-click run**: in the active Icepak window, open **Automation → Run PyAEDT Script**
+  and select `hp_network_gui.py`.
+- **Pin to toolbar**: open **Automation → Extension Manager → Custom**, point it
+  to `hp_network_gui.py` to launch it directly from the AEDT ribbon.
+
+### Interface overview
+
+- **Top bar**: shows the active AEDT project/design, **Refresh from AEDT**
+  (loads setups and Named Selections without freezing the UI), **Load JSON** /
+  **Save JSON** (`hp_config.json`), and a Light/Dark theme switcher.
+- **Tab 1 — Pipes & Geometry**:
+  - Manage multiple pipes (`+ Add`, `Clone`, `Delete`, `Enable / Disable`) or
+    click **Auto-detect NS** to discover pipes automatically from AEDT Named
+    Selections matching `ns_pattern`.
+  - Switch between **Rounded Rect (CFD Box)** and **Circular** cross-sections,
+    assign/edit reusable **Presets**, apply built-in working-fluid material
+    templates (Copper+Water, Aluminum+Ammonia, SS316+Sodium), and pick Named
+    Selections from dropdowns populated by AEDT.
+  - **Live Physics Preview** recalculates `k_eff`, `R_evap`, `R_adiab`,
+    `R_cond`, `R_wall_ax`, `R_wick_ax`, `P_real/P_cad`, and `A_wall/A_wick` as
+    you type.
+- **Tab 2 — Solver & Output**: select the Icepak setup, optional project/design,
+  global initial temperature, `ns_pattern`, coupled convergence controls
+  (`n_max_iter`, `dT_tol`, `dQ_tol`, `relaxation`, `rebuild_dT_min`), and CSV
+  output paths.
+- **Tab 3 — Run & Results**: displays the ensemble `ΣQ` summary, per-pipe
+  results table (highlighting any reverse-flow pipes), and live scrolling
+  execution log streamed from a background thread via **Build Only** or
+  **Build & Solve (Iterate)**.
+
+## Running headless / script-only inside AEDT
 
 No extra packages are required beyond PyAEDT (only CPython stdlib `json`,
 `csv`, `math`, `copy`).
