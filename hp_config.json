@@ -4,24 +4,23 @@
   "setup": "Setup1",
   "build_only": false,
   "initial_temperature": 350,
+  "ns_pattern": "NS_{SEC}_{PIPE}",
 
   "convergence": {
     "n_max_iter": 15,
     "dT_tol": 0.5,
-    "dQ_tol": 1.0
+    "dQ_tol": 1.0,
+    "relaxation": 1.0,
+    "rebuild_dT_min": 0.05
   },
 
   "output": {
-    "log": "results/iter_log.csv"
+    "log": "results/iter_log.csv",
+    "summary": "results/pipes_summary.csv"
   },
 
-  "pipes": {
-    "HP1": {
-      "named_selections": {
-        "evap": "NS_EVAP_HP1",
-        "adiab": "NS_ADIAB_HP1",
-        "cond": "NS_COND_HP1"
-      },
+  "presets": {
+    "cu_water_round": {
       "include_axial_adiabatic": true,
       "dims": {
         "L_evap": "300mm",
@@ -37,6 +36,41 @@
         "porosity": 0.6,
         "fluid_k_constant": 0.65,
         "fluid_k_points": [[273, 0.561], [293, 0.598], [313, 0.628], [333, 0.651], [353, 0.670], [373, 0.681]]
+      }
+    },
+    "cu_water_flat_12x4": {
+      "include_axial_adiabatic": true,
+      "dims": {
+        "L_evap": "100mm",
+        "L_adiab": "150mm",
+        "L_cond": "100mm",
+        "width": "12mm",
+        "height": "4mm",
+        "r_corner": "2mm",
+        "t_wall": "0.5mm",
+        "t_wick": "0.5mm",
+        "cfd_sharp_box": true
+      },
+      "materials": {
+        "wall_k": 385.0,
+        "k_wick_solid": 385.0,
+        "porosity": 0.6,
+        "fluid_k_constant": 0.65,
+        "fluid_k_points": [[273, 0.561], [293, 0.598], [313, 0.628], [333, 0.651], [353, 0.670], [373, 0.681]]
+      }
+    }
+  },
+
+  "pipes": {
+    "HP1": {
+      "preset": "cu_water_round",
+      "enabled": true
+    },
+    "HP2": {
+      "preset": "cu_water_flat_12x4",
+      "enabled": false,
+      "dims": {
+        "L_adiab": "200mm"
       }
     }
   }

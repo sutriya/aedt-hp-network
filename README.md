@@ -1,23 +1,27 @@
 # HP-Toolkit — Icepak heat-pipe resistance networks (PyAEDT)
 
 `hp_network.py` builds **Network** thermal boundary conditions in Ansys Icepak
-for heat pipes modelled as a lumped resistance network, following
-**Zuo & Faghri (1998)** — *"A network thermodynamic analysis of the heat pipe"*
-(see `zuo1998.md`) and **Guo et al. (2022)** — *"An Improved Model of the Heat
-Pipe Based on the Network Method"* (see
+for single or multiple heat pipes modelled as lumped resistance networks,
+following **Zuo & Faghri (1998)** — *"A network thermodynamic analysis of the
+heat pipe"* (see `zuo1998.md`) and **Guo et al. (2022)** — *"An Improved Model
+of the Heat Pipe Based on the Network Method"* (see
 `An_Improved_Model_of_the_Heat_Pipe_Based_on_the_Ne.md`).
 
 ## What it does
 
-For every pipe listed in `hp_config.json` it:
+For every enabled pipe listed in `hp_config.json` it:
 
 1. Connects to the **active AEDT Icepak window** (`new_desktop=False`,
    `close_on_exit=False`) and releases only the gRPC handle on exit without
    closing projects or AEDT.
-2. Reads the prepared **named selections** (one per section) to find and
-   validate the evaporator, adiabatic, and condenser faces and convert their
-   CAD areas from `model_units^2` to SI `m^2`.
-3. Creates one Icepak **Network** BC per pipe (assuming hollow pipe bodies with
+2. Expands `defaults`, `presets`, per-pipe overrides, and `ns_pattern`
+   (e.g. `NS_{SEC}_{PIPE}` → `NS_EVAP_HP1`, `NS_ADIAB_HP1`, `NS_COND_HP1`).
+   Disabled pipes (`"enabled": false`) have any existing Network BC removed from
+   the design so they do not interfere with the CFD solve.
+3. Validates all CAD faces across **every** active pipe (converting areas from
+   `model_units^2` to SI `m^2`) and rejects duplicate face assignments both
+   within a pipe (`evap` vs `cond`) and across different pipes (`HP1` vs `HP2`).
+4. Creates one Icepak **Network** BC per pipe (assuming hollow pipe bodies with
    `solve_inside = False`) with a **3-section, 3-layer** topology
    (`Evap` / `Adiab` / `Cond`, `Wall` / `Wick` / `Vapor`):
 
@@ -31,10 +35,12 @@ For every pipe listed in `hp_config.json` it:
    - every node is connected (an Icepak requirement — no dangling nodes);
    - evaporator, adiabatic, and condenser faces are **floating** — heat enters
      and leaves through the CFD mesh at the faces;
-   - physical resistances live on the **R-links**;
+   - deterministic link names (`<HP>_R_Face<id>_Wall<sec>`, `<HP>_R_Wall_Wick_<sec>`, etc.)
+     and explicit `props={"Nodes": {}, "Links": {}}` prevent PyAEDT from loading
+     stale links from previously saved `.aedt` files;
    - if `L_adiab == 0`, falls back cleanly to a 2-section (`Evap` / `Cond`) network.
 
-4. Computes the radial and axial resistances from the real cross-section
+5. Computes the radial and axial resistances from the real cross-section
    geometry (either **rounded rectangle / flattened pipe** or **circular
    cylinder**):
    - **Rounded rectangle** (`width` $W$, `height` $H$, outer corner fillet
@@ -57,46 +63,72 @@ For every pipe listed in `hp_config.json` it:
          k_eff = k_l * ((k_l + k_s) - (1-phi)*(k_l - k_s))
                      / ((k_l + k_s) + (1-phi)*(k_l - k_s))
 
-5. **Iterates**: after each Icepak solve it reads the surface-averaged
-   evaporator, adiabatic (if present), and condenser face temperatures via
-   Fields Summary (`ipk.post.evaluate_faces_quantity`), solves the exact nodal
-   Kirchhoff balance over the active resistor network (`Wall` + `Wick` +
-   `Vapor`) to recover `Q_evap`, `Q_adiab`, `Q_cond` (`Q_evap + Q_adiab == Q_cond`),
-   and `T_vapor`, re-evaluates temperature-dependent resistances, and re-solves
-   until `|dT_vapor| < dT_tol` and `max(|dQ_evap|, |dQ_cond|) < dQ_tol`
-   (keeping the converged networks and solution intact on exit).
+6. **Iterates over the coupled multi-pipe ensemble**:
+   - After each Icepak solve, reads surface-averaged temperatures for **all**
+     sections of **all** active pipes in a **single batched `FieldSummary`**
+     call (directly referencing clean Named Selections with zero temporary
+     modeler edits, falling back to `evaluate_faces_quantity` if needed).
+   - Solves the exact nodal Kirchhoff balance per pipe at its live `built_temps`
+     to recover `Q_evap`, `Q_adiab`, `Q_cond` (`Q_evap + Q_adiab == Q_cond`),
+     and `T_vapor`.
+   - Applies optional under-relaxation (`convergence.relaxation`) and
+     **selective rebuild** (`convergence.rebuild_dT_min`), recreating only the
+     pipes whose evaluation temperature actually changed.
+   - Stops cleanly once all active pipes satisfy `|dT_vapor| < dT_tol` and
+     `max(|dQ_evap|, |dQ_cond|) < dQ_tol` (keeping the converged networks and
+     solution intact), flags any reverse heat flow (`Q_evap < 0`), and writes
+     both the iteration history and ensemble summary CSVs.
 
 ## Geometry contract (named selections)
 
 Prepare one named selection per heat-pipe section in the CAD model (AEDT
-2026.1+ *NamedSelections*, or legacy face *Lists*). Reference them by name in
-the config under `pipes.<name>.named_selections`:
+2026.1+ *NamedSelections*, or legacy face *Lists*). Either let `ns_pattern`
+resolve them automatically (`NS_{SEC}_{PIPE}` → `NS_EVAP_HP1`, `NS_ADIAB_HP1`,
+`NS_COND_HP1`) or override explicitly under `pipes.<name>.named_selections`:
 
 | key     | meaning                                                                           |
 |---------|-----------------------------------------------------------------------------------|
 | `evap`  | faces of the evaporator heat-exchange surface                                     |
-| `adiab` | faces of the adiabatic section (optional; heat loss/gain is included if present)  |
+| `adiab` | faces of the adiabatic section (optional; auto-pattern skipped if absent in CAD)  |
 | `cond`  | faces of the condenser heat-exchange surface                                      |
 
 Each section may contain multiple faces; per-face R-links are split in
 parallel by face area so the total section resistance matches the computed
-value.
+value. No two pipes may share the same CAD face ID.
 
-## Cross-section configuration (`pipes.<name>.dims`)
+## Multi-pipe & cross-section configuration (`hp_config.json`)
 
-### Option A: Flattened / rounded-rectangle pipe (drawn as a rectangular box in CFD)
+Shared pipe templates live under `presets` (and/or `defaults`). Each entry in
+`pipes` references `"preset"` and overrides only what differs:
 
 ```json
-"dims": {
-  "L_evap": "100mm",
-  "L_adiab": "150mm",
-  "L_cond": "100mm",
-  "width": "12mm",
-  "height": "4mm",
-  "r_corner": "2mm",
-  "t_wall": "0.5mm",
-  "t_wick": "0.5mm",
-  "cfd_sharp_box": true
+"ns_pattern": "NS_{SEC}_{PIPE}",
+"presets": {
+  "cu_water_flat_12x4": {
+    "include_axial_adiabatic": true,
+    "dims": {
+      "L_evap": "100mm",
+      "L_adiab": "150mm",
+      "L_cond": "100mm",
+      "width": "12mm",
+      "height": "4mm",
+      "r_corner": "2mm",
+      "t_wall": "0.5mm",
+      "t_wick": "0.5mm",
+      "cfd_sharp_box": true
+    },
+    "materials": {
+      "wall_k": 385.0,
+      "k_wick_solid": 385.0,
+      "porosity": 0.6,
+      "fluid_k_points": [[273, 0.561], [293, 0.598], [313, 0.628], [333, 0.651], [353, 0.670], [373, 0.681]]
+    }
+  }
+},
+"pipes": {
+  "HP1": { "preset": "cu_water_flat_12x4" },
+  "HP2": { "preset": "cu_water_flat_12x4", "dims": { "L_adiab": "200mm" } },
+  "HP3": { "preset": "cu_water_flat_12x4", "enabled": false }
 }
 ```
 
@@ -106,24 +138,13 @@ value.
 - `cfd_sharp_box` defaults to `true` for `width`/`height` pipes (expected full
   CFD lateral perimeter `2*(width + height)`); set `false` if the CAD model
   already includes the corner fillets.
-
-### Option B: Circular cylinder pipe
-
-```json
-"dims": {
-  "L_evap": "300mm",
-  "L_adiab": "200mm",
-  "L_cond": "500mm",
-  "r_wall_out": "12.5mm",
-  "r_wall_in": "10.5mm",
-  "r_vapor": "9.5mm"
-}
-```
+- Circular pipes continue to work identically via `r_wall_out`, `r_wall_in`,
+  `r_vapor`.
 
 ## Running inside AEDT
 
 No extra packages are required beyond PyAEDT (only CPython stdlib `json`,
-`csv`, `math`).
+`csv`, `math`, `copy`).
 
 Launch `hp_network.py` directly from AEDT's **Automation → Run PyAEDT Script**
 (or the AEDT Python window). The script auto-finds `hp_config.json` next to
@@ -138,27 +159,28 @@ To build the networks without solving, set `"build_only": true` in
 - `project`, `design`, `setup` — optional project/design selection in the
   active AEDT window (`null` uses the currently active ones) and setup name.
 - `build_only` — if `true`, builds networks and saves without solving.
-- `initial_temperature` (K) — first-guess working-fluid temperature.
-- `convergence.n_max_iter / dT_tol / dQ_tol` — iteration control.
-- `pipes.<name>.dims` — section lengths and cross-section geometry (see above).
-- `pipes.<name>.materials` — `wall_k` (or `wall_k_points`), `k_wick_solid`,
-  `porosity`, `fluid_k_constant` (or temperature table `fluid_k_points` as
-  `[T_K, k]`).
-- `pipes.<name>.include_axial_adiabatic` — switch on/off axial wall and wick
-  conduction links (default `true`).
+- `initial_temperature` (K) — global first-guess working-fluid temperature
+  (can also be overridden per pipe).
+- `ns_pattern` — naming pattern for auto-resolving Named Selections
+  (default `"NS_{SEC}_{PIPE}"`; supports `{PIPE}`, `{pipe}`, `{SEC}`, `{sec}`).
+- `convergence`:
+  - `n_max_iter`, `dT_tol`, `dQ_tol` — ensemble iteration stopping criteria.
+  - `relaxation` — under-relaxation factor in `(0, 1]` (default `1.0`).
+  - `rebuild_dT_min` — minimum `|ΔT_eval|` (K) to rebuild a pipe's Network BC
+    between iterations (default `0.05`).
+- `presets` / `defaults` — reusable templates merged into each pipe under `pipes`.
+- `pipes.<name>.enabled` — if `false`, skips the pipe and removes any existing
+  Network BC with that name from the Icepak design.
 
 ## Outputs
 
-- `hp_network.log` — execution trace, CAD area coverage diagnostics, and any
-  errors/tracebacks.
-- `results/iter_log.csv` — per iteration: section mean face temperatures
-  (`T_evap`, `T_adiab`, `T_cond`), `T_vapor`, `Q_evap`, `Q_adiab`, `Q_cond`,
-  `R_evap`, `R_cond`, `k_eff` per pipe.
-
-## Notes
-
-- Units: dimensions and temperatures in the config are parsed from strings
-  (`mm`, `cm`, `m`, `K`/`kel`, `cel`); plain numbers are metres / Kelvin.
-- The evaporator power is **floating**: no heat source is imposed on the
-  network. To benchmark against a fixed load, impose a `Power` on the vapor
-  internal node in `build_pipe_network()` instead.
+- `hp_network.log` — execution trace, CAD area coverage diagnostics, ensemble
+  `ΣQ` summary, reverse-flow warnings, and tracebacks.
+- `results/iter_log.csv` — tidy long-format iteration log (one row per
+  `(iter, pipe)`): `measured`, `converged`, `T_evap_K`, `T_adiab_K`,
+  `T_cond_K`, `T_vapor_K`, `T_vapor_C`, `Q_evap_W`, `Q_adiab_W`, `Q_cond_W`,
+  `R_evap_KW`, `R_cond_KW`, `k_eff`, `dT_K`, `dQ_W`.
+- `results/pipes_summary.csv` — final per-pipe summary: `shape`, `measured`,
+  `converged`, `reverse_flow`, temperatures in °C/K, `Q_evap_W`, `Q_adiab_W`,
+  `Q_cond_W`, effective thermal resistance `R_eff_KW`, component resistances,
+  and `k_eff`.
