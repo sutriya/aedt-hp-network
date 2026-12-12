@@ -1,9 +1,11 @@
 {
+  "mode": "analytical",
   "project": null,
   "design": null,
   "setup": "Setup1",
   "build_only": false,
   "initial_temperature": 350,
+  "initial_power": null,
   "ns_pattern": "NS_{SEC}_{PIPE}",
 
   "convergence": {
@@ -58,6 +60,15 @@
         "fluid_k_constant": 0.65,
         "fluid_k_points": [[273, 0.561], [293, 0.598], [313, 0.628], [333, 0.651], [353, 0.670], [373, 0.681]]
       }
+    },
+    "exp_sample_50w": {
+      "dT_vs_Q": [
+        [5.0, 0.75],
+        [15.0, 2.10],
+        [30.0, 4.20],
+        [45.0, 6.80],
+        [55.0, 16.50]
+      ]
     }
   },
 

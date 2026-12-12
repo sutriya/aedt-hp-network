@@ -401,14 +401,24 @@ DEFAULT_CIRCULAR_DIMS: dict[str, Any] = {
     "r_vapor": "9.5mm",
 }
 
+SAMPLE_EMPIRICAL_POINTS: list[list[float]] = [
+    [5.0, 0.75],
+    [15.0, 2.10],
+    [30.0, 4.20],
+    [45.0, 6.80],
+    [55.0, 16.50],
+]
+
 
 def _default_config() -> dict[str, Any]:
     return {
+        "mode": "analytical",
         "project": None,
         "design": None,
         "setup": "Setup1",
         "build_only": False,
         "initial_temperature": 350.0,
+        "initial_power": None,
         "ns_pattern": "NS_{SEC}_{PIPE}",
         "convergence": {
             "n_max_iter": 15,
@@ -426,7 +436,10 @@ def _default_config() -> dict[str, Any]:
                 "include_axial_adiabatic": True,
                 "dims": copy.deepcopy(DEFAULT_ROUNDED_RECT_DIMS),
                 "materials": copy.deepcopy(MATERIAL_TEMPLATES["Copper + Water (273-373 K)"]),
-            }
+            },
+            "exp_sample_50w": {
+                "dT_vs_Q": copy.deepcopy(SAMPLE_EMPIRICAL_POINTS),
+            },
         },
         "pipes": {
             "HP1": {
@@ -500,7 +513,9 @@ class HPNetworkGUI:
         self._busy = False
         self._loading_pipe = False
         self._selected_pipe: str | None = None
+        self._active_mode: str = "analytical"
         self._current_fluid_k_points: list[list[float]] | None = None
+        self._current_dt_vs_q: list[list[float]] = []
         self._msg_queue: queue.Queue[tuple] = queue.Queue()
         self._poll_id: str | None = None
 
@@ -546,6 +561,7 @@ class HPNetworkGUI:
 
         # Populate UI from config & any existing summary CSV
         self._load_solver_fields_from_cfg()
+        self._apply_mode_visibility()
         self._refresh_preset_combo_values()
         self._refresh_pipes_tree(select_first=True)
         self._load_existing_summary_csv()
@@ -565,15 +581,24 @@ class HPNetworkGUI:
         self.var_aedt_status = tk.StringVar(value="AEDT: not queried")
         self.var_config_label = tk.StringVar(value=os.path.basename(self.config_path))
 
+        # Global calculation mode
+        self.var_mode = tk.StringVar(value="analytical")
+        self.var_global_init_q = tk.StringVar(value="")
+
         # Pipe settings
         self.var_pipe_name = tk.StringVar()
         self.var_pipe_enabled = tk.BooleanVar(value=True)
         self.var_pipe_preset = tk.StringVar(value=self.NO_PRESET_LABEL)
         self.var_pipe_init_t = tk.StringVar()
+        self.var_pipe_init_q = tk.StringVar()
         self.var_ns_evap = tk.StringVar()
         self.var_ns_adiab = tk.StringVar()
         self.var_ns_cond = tk.StringVar()
         self.var_ns_hint = tk.StringVar(value="")
+
+        # Empirical point editor inputs
+        self.var_pt_q = tk.StringVar(value="")
+        self.var_pt_dt = tk.StringVar(value="")
 
         # Geometry
         self.var_shape = tk.StringVar(value="rounded_rect")
@@ -648,6 +673,8 @@ class HPNetworkGUI:
             self.var_include_axial,
             self.var_use_kl_curve,
             self.var_global_init_t,
+            self.var_pipe_init_q,
+            self.var_global_init_q,
         )
         for v in preview_vars:
             v.trace_add("write", lambda *_args: self._on_editor_changed())
@@ -864,15 +891,47 @@ class HPNetworkGUI:
     # ------------------------------------------------------------------
 
     def _build_tab_pipes(self) -> None:
-        self.tab_pipes.grid_rowconfigure(0, weight=1)
-        self.tab_pipes.grid_columnconfigure(0, weight=0, minsize=310)
+        self.tab_pipes.grid_rowconfigure(1, weight=1)
+        self.tab_pipes.grid_columnconfigure(0, weight=0, minsize=315)
         self.tab_pipes.grid_columnconfigure(1, weight=1)
+
+        # Top global mode selector bar (one mode for the entire calculation)
+        mode_bar = ttk.LabelFrame(
+            self.tab_pipes, text="Calculation Mode (applies to all pipes)", style="PyAEDT.TLabelframe", padding=(8, 4)
+        )
+        mode_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        mode_bar.grid_columnconfigure(2, weight=1)
+
+        ttk.Radiobutton(
+            mode_bar,
+            text="Analytical (Geometry & Materials)",
+            value="analytical",
+            variable=self.var_mode,
+            style="PyAEDT.TRadiobutton",
+            command=self._on_mode_changed,
+        ).grid(row=0, column=0, sticky="w", padx=(0, 14))
+        ttk.Radiobutton(
+            mode_bar,
+            text="Empirical Curve dT(Q)  [Adiabatic OFF]",
+            value="empirical",
+            variable=self.var_mode,
+            style="PyAEDT.TRadiobutton",
+            command=self._on_mode_changed,
+        ).grid(row=0, column=1, sticky="w", padx=(0, 14))
+
+        self.frm_global_q0 = ttk.Frame(mode_bar, style="PyAEDT.TFrame")
+        ttk.Label(self.frm_global_q0, text="Global Initial Q0 (W, blank=auto):", style="PyAEDT.TLabel").pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Entry(self.frm_global_q0, textvariable=self.var_global_init_q, style="PyAEDT.TEntry", width=9).pack(
+            side="left"
+        )
 
         # Left column: Pipe List & Controls
         left = ttk.LabelFrame(
             self.tab_pipes, text="Heat Pipes", style="PyAEDT.TLabelframe", padding=6
         )
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
         left.grid_rowconfigure(0, weight=1)
         left.grid_columnconfigure(0, weight=1)
 
@@ -888,13 +947,13 @@ class HPNetworkGUI:
         self.tree_pipes.heading("on", text="On")
         self.tree_pipes.heading("pipe", text="Pipe")
         self.tree_pipes.heading("preset", text="Preset")
-        self.tree_pipes.heading("shape", text="Shape")
+        self.tree_pipes.heading("shape", text="Type")
         self.tree_pipes.heading("ns", text="NS")
 
         self.tree_pipes.column("on", width=32, anchor="center", stretch=False)
-        self.tree_pipes.column("pipe", width=70, anchor="w")
-        self.tree_pipes.column("preset", width=105, anchor="w")
-        self.tree_pipes.column("shape", width=55, anchor="center")
+        self.tree_pipes.column("pipe", width=68, anchor="w")
+        self.tree_pipes.column("preset", width=102, anchor="w")
+        self.tree_pipes.column("shape", width=64, anchor="center")
         self.tree_pipes.column("ns", width=48, anchor="center")
 
         sb_pipes = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree_pipes.yview)
@@ -931,7 +990,7 @@ class HPNetworkGUI:
 
         # Right column: Selected Pipe Editor + Live Preview
         right = ttk.Frame(self.tab_pipes, style="PyAEDT.TFrame")
-        right.grid(row=0, column=1, sticky="nsew")
+        right.grid(row=1, column=1, sticky="nsew")
         right.grid_columnconfigure(0, weight=1)
         right.grid_rowconfigure(2, weight=1)
 
@@ -1001,10 +1060,11 @@ class HPNetworkGUI:
             row=3, column=0, columnspan=6, sticky="w", pady=(2, 0)
         )
 
-        # --- Card 2: Geometry & Materials ---
-        grp_gm = ttk.LabelFrame(
+        # --- Card 2A: Analytical Geometry & Materials ---
+        self.grp_gm = ttk.LabelFrame(
             right, text="Cross-Section Geometry & Materials", style="PyAEDT.TLabelframe", padding=8
         )
+        grp_gm = self.grp_gm
         grp_gm.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         grp_gm.grid_columnconfigure(0, weight=1)
         grp_gm.grid_columnconfigure(1, weight=1)
@@ -1168,16 +1228,98 @@ class HPNetworkGUI:
             row=5, column=0, columnspan=4, sticky="w"
         )
 
+        # --- Card 2B: Empirical dT(Q) Curve Editor ---
+        self.grp_emp = ttk.LabelFrame(
+            right, text="Experimental Characteristic Curve dT(Q)  [Adiabatic OFF]", style="PyAEDT.TLabelframe", padding=8
+        )
+        self.grp_emp.grid_columnconfigure(0, weight=1)
+        self.grp_emp.grid_columnconfigure(1, weight=1)
+
+        # Left sub-panel: (Q, dT, R) table
+        emp_tbl = ttk.Frame(self.grp_emp, style="PyAEDT.TFrame")
+        emp_tbl.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        emp_tbl.grid_rowconfigure(0, weight=1)
+        emp_tbl.grid_columnconfigure(0, weight=1)
+
+        self.tree_curve = ttk.Treeview(
+            emp_tbl, columns=("q", "dt", "r"), show="headings", selectmode="browse", height=6
+        )
+        self.tree_curve.heading("q", text="Q (W)")
+        self.tree_curve.heading("dt", text="dT (K / °C)")
+        self.tree_curve.heading("r", text="R = dT/Q (K/W)")
+        self.tree_curve.column("q", width=85, anchor="e")
+        self.tree_curve.column("dt", width=95, anchor="e")
+        self.tree_curve.column("r", width=110, anchor="e")
+
+        sb_curve = ttk.Scrollbar(emp_tbl, orient="vertical", command=self.tree_curve.yview)
+        self.tree_curve.configure(yscrollcommand=sb_curve.set)
+        self.tree_curve.grid(row=0, column=0, sticky="nsew")
+        sb_curve.grid(row=0, column=1, sticky="ns")
+        self.tree_curve.bind("<<TreeviewSelect>>", self._on_curve_point_selected)
+
+        # Right sub-panel: point edit & import controls
+        emp_ctrl = ttk.Frame(self.grp_emp, style="PyAEDT.TFrame")
+        emp_ctrl.grid(row=0, column=1, sticky="nsew")
+        emp_ctrl.grid_columnconfigure(1, weight=1)
+        emp_ctrl.grid_columnconfigure(3, weight=1)
+
+        ttk.Label(emp_ctrl, text="Q (W):", style="PyAEDT.TLabel").grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Entry(emp_ctrl, textvariable=self.var_pt_q, style="PyAEDT.TEntry", width=9).grid(
+            row=0, column=1, sticky="ew", padx=(4, 8), pady=2
+        )
+        ttk.Label(emp_ctrl, text="dT (K/°C):", style="PyAEDT.TLabel").grid(row=0, column=2, sticky="w", pady=2)
+        ttk.Entry(emp_ctrl, textvariable=self.var_pt_dt, style="PyAEDT.TEntry", width=9).grid(
+            row=0, column=3, sticky="ew", padx=(4, 0), pady=2
+        )
+
+        pt_btns = ttk.Frame(emp_ctrl, style="PyAEDT.TFrame")
+        pt_btns.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 4))
+        ttk.Button(
+            pt_btns, text="+ Add / Update", style="PyAEDT.TButton", command=self.add_or_update_curve_point
+        ).pack(side="left", expand=True, fill="x", padx=(0, 3))
+        ttk.Button(
+            pt_btns, text="Delete Point", style="PyAEDT.TButton", command=self.delete_selected_curve_point
+        ).pack(side="left", expand=True, fill="x", padx=3)
+        ttk.Button(
+            pt_btns, text="Clear", style="PyAEDT.Danger.TButton", command=self.clear_curve_points
+        ).pack(side="left", padx=(3, 0))
+
+        imp_btns = ttk.Frame(emp_ctrl, style="PyAEDT.TFrame")
+        imp_btns.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(2, 6))
+        ttk.Button(
+            imp_btns, text="Import CSV / TXT...", style="PyAEDT.TButton", command=self.import_curve_dialog
+        ).pack(side="left", expand=True, fill="x", padx=(0, 3))
+        ttk.Button(
+            imp_btns, text="Paste (Excel)", style="PyAEDT.TButton", command=self.paste_curve_from_clipboard
+        ).pack(side="left", expand=True, fill="x", padx=3)
+        ttk.Button(
+            imp_btns, text="Sample Curve", style="PyAEDT.TButton", command=self.load_sample_curve
+        ).pack(side="left", padx=(3, 0))
+
+        q0_row = ttk.Frame(emp_ctrl, style="PyAEDT.TFrame")
+        q0_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(2, 4))
+        ttk.Label(q0_row, text="Pipe Initial Q0 (W, blank=auto):", style="PyAEDT.TLabel").pack(side="left")
+        ttk.Entry(q0_row, textvariable=self.var_pipe_init_q, style="PyAEDT.TEntry", width=10).pack(
+            side="left", padx=(6, 0)
+        )
+
+        ttk.Label(
+            emp_ctrl,
+            text="Anchored at (0, 0): R(Q <= Q_min) = dT_1 / Q_1.\nSupports CSV / TSV / Russian Excel (comma decimals).",
+            style="PyAEDT.Muted.TLabel",
+            justify="left",
+        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(2, 0))
+
         # --- Card 3: Live Resistance Preview ---
-        grp_prev = ttk.LabelFrame(
+        self.grp_prev = ttk.LabelFrame(
             right, text="Live Physics Preview (Zuo & Faghri / Guo et al.)", style="PyAEDT.TLabelframe", padding=6
         )
-        grp_prev.grid(row=2, column=0, sticky="nsew")
-        grp_prev.grid_rowconfigure(0, weight=1)
-        grp_prev.grid_columnconfigure(0, weight=1)
+        self.grp_prev.grid(row=2, column=0, sticky="nsew")
+        self.grp_prev.grid_rowconfigure(0, weight=1)
+        self.grp_prev.grid_columnconfigure(0, weight=1)
 
         self.lbl_preview = ttk.Label(
-            grp_prev,
+            self.grp_prev,
             textvariable=self.var_preview_text,
             style="PyAEDT.Preview.TLabel",
             justify="left",
@@ -1329,6 +1471,7 @@ class HPNetworkGUI:
             self.tree_results.heading(col, text=title)
             self.tree_results.column(col, width=width, anchor="center" if col != "pipe" else "w")
         self.tree_results.tag_configure("reverse", foreground="#CF222E")
+        self.tree_results.tag_configure("dryout", foreground="#D97706")
 
         sb_res = ttk.Scrollbar(grp_res, orient="vertical", command=self.tree_results.yview)
         self.tree_results.configure(yscrollcommand=sb_res.set)
@@ -1379,6 +1522,41 @@ class HPNetworkGUI:
         presets = sorted((self.cfg.get("presets") or {}).keys())
         self.cb_preset["values"] = [self.NO_PRESET_LABEL] + presets
 
+    def _pipe_type_label(self, eff: dict[str, Any]) -> str:
+        if self._active_mode == "empirical":
+            pts = eff.get("dT_vs_Q") or []
+            return f"{len(pts)} pts" if pts else "No pts"
+        return "Rect" if _pipe_shape(eff.get("dims") or {}) == "rounded_rect" else "Circ"
+
+    def _apply_mode_visibility(self) -> None:
+        mode = self._active_mode
+        if mode == "empirical":
+            self.grp_gm.grid_forget()
+            self.grp_emp.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+            self.frm_global_q0.grid(row=0, column=3, sticky="e")
+            self.cb_ns_adiab.configure(state="disabled")
+            self.grp_prev.configure(text="Live Physics Preview (Empirical dT(Q) Curve)")
+        else:
+            self.grp_emp.grid_forget()
+            self.grp_gm.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+            self.frm_global_q0.grid_forget()
+            self.cb_ns_adiab.configure(state="normal")
+            self.grp_prev.configure(text="Live Physics Preview (Zuo & Faghri / Guo et al.)")
+        if self._selected_pipe:
+            self._update_ns_hint(self._selected_pipe)
+
+    def _on_mode_changed(self) -> None:
+        new_mode = self.var_mode.get()
+        if new_mode == self._active_mode:
+            return
+        if self._selected_pipe and self._selected_pipe in (self.cfg.get("pipes") or {}):
+            self._commit_current_pipe(refresh_tree=False)
+        self._active_mode = new_mode
+        self.cfg["mode"] = new_mode
+        self._apply_mode_visibility()
+        self._refresh_pipes_tree(select_name=self._selected_pipe, select_first=True)
+        self.var_status.set(f"Calculation mode switched to '{new_mode}'.")
+
     def _refresh_pipes_tree(self, select_name: str | None = None, select_first: bool = False) -> None:
         prev_sel = select_name or self._selected_pipe
         for item in self.tree_pipes.get_children():
@@ -1390,11 +1568,10 @@ class HPNetworkGUI:
             enabled = bool(eff.get("enabled", True))
             on_str = "✓" if enabled else "—"
             preset_str = raw.get("preset") or "—"
-            shape = _pipe_shape(eff.get("dims") or {})
-            shape_str = "Rect" if shape == "rounded_rect" else "Circ"
+            type_str = self._pipe_type_label(eff)
             ns = raw.get("named_selections") or {}
             ns_str = "Custom" if ns else "Auto"
-            self.tree_pipes.insert("", "end", iid=hp_name, values=(on_str, hp_name, preset_str, shape_str, ns_str))
+            self.tree_pipes.insert("", "end", iid=hp_name, values=(on_str, hp_name, preset_str, type_str, ns_str))
 
         children = self.tree_pipes.get_children()
         target = None
@@ -1430,9 +1607,9 @@ class HPNetworkGUI:
         eff = self._effective_pipe_dict(hp_name)
         on_str = "✓" if bool(eff.get("enabled", True)) else "—"
         preset_str = raw.get("preset") or "—"
-        shape_str = "Rect" if _pipe_shape(eff.get("dims") or {}) == "rounded_rect" else "Circ"
+        type_str = self._pipe_type_label(eff)
         ns_str = "Custom" if (raw.get("named_selections") or {}) else "Auto"
-        self.tree_pipes.item(hp_name, values=(on_str, hp_name, preset_str, shape_str, ns_str))
+        self.tree_pipes.item(hp_name, values=(on_str, hp_name, preset_str, type_str, ns_str))
 
     def _load_pipe_into_editor(self, hp_name: str) -> None:
         self._loading_pipe = True
@@ -1450,6 +1627,8 @@ class HPNetworkGUI:
             self.var_pipe_preset.set(preset if preset else self.NO_PRESET_LABEL)
             init_t = raw.get("initial_temperature")
             self.var_pipe_init_t.set("" if init_t is None else str(init_t))
+            init_q = raw.get("initial_power")
+            self.var_pipe_init_q.set("" if init_q is None else str(init_q))
 
             self.var_ns_evap.set(str(ns.get("evap", "")))
             self.var_ns_adiab.set(str(ns.get("adiab", "")))
@@ -1492,6 +1671,12 @@ class HPNetworkGUI:
                 )
                 self.var_use_kl_curve.set(False)
             self._update_kl_curve_info()
+
+            raw_emp = eff.get("dT_vs_Q") or []
+            self._current_dt_vs_q = sorted([[float(p[0]), float(p[1])] for p in raw_emp], key=lambda x: x[0])
+            self.var_pt_q.set("")
+            self.var_pt_dt.set("")
+            self._refresh_curve_tree()
         finally:
             self._loading_pipe = False
 
@@ -1503,7 +1688,12 @@ class HPNetworkGUI:
             e = pat.format(PIPE=hp_name, pipe=hp_name.lower(), SEC="EVAP", sec="evap")
             a = pat.format(PIPE=hp_name, pipe=hp_name.lower(), SEC="ADIAB", sec="adiab")
             c = pat.format(PIPE=hp_name, pipe=hp_name.lower(), SEC="COND", sec="cond")
-            self.var_ns_hint.set(f"Blank NS auto-resolves via pattern -> {e} / {a} (optional) / {c}")
+            if self._active_mode == "empirical":
+                self.var_ns_hint.set(
+                    f"Empirical mode: Adiabatic disabled. Blank Evap/Cond auto-resolves -> {e} / {c}"
+                )
+            else:
+                self.var_ns_hint.set(f"Blank NS auto-resolves via pattern -> {e} / {a} (optional) / {c}")
         except Exception:
             self.var_ns_hint.set("Blank NS auto-resolves via ns_pattern.")
 
@@ -1554,12 +1744,174 @@ class HPNetworkGUI:
             self._commit_current_pipe(refresh_tree=False, detach_preset=True)
         else:
             raw["preset"] = preset_name
-            # Reset dims/materials overrides so user sees the newly chosen preset cleanly
-            raw.pop("dims", None)
-            raw.pop("materials", None)
-            raw.pop("include_axial_adiabatic", None)
+            if self._active_mode == "empirical":
+                raw.pop("dT_vs_Q", None)
+                raw.pop("initial_power", None)
+            else:
+                raw.pop("dims", None)
+                raw.pop("materials", None)
+                raw.pop("include_axial_adiabatic", None)
             self._load_pipe_into_editor(self._selected_pipe)
         self._update_tree_row(self._selected_pipe)
+
+    # ------------------------------------------------------------------
+    # Empirical dT(Q) Curve Table Operations
+    # ------------------------------------------------------------------
+
+    def _refresh_curve_tree(self) -> None:
+        for item in self.tree_curve.get_children():
+            self.tree_curve.delete(item)
+        for idx, (q, dt) in enumerate(self._current_dt_vs_q):
+            r_val = dt / q if q > 0 else 0.0
+            self.tree_curve.insert("", "end", iid=str(idx), values=(f"{q:.3g}", f"{dt:.4g}", f"{r_val:.4f}"))
+
+    def _on_curve_point_selected(self, _event=None) -> None:
+        sel = self.tree_curve.selection()
+        if not sel:
+            return
+        try:
+            idx = int(sel[0])
+            q, dt = self._current_dt_vs_q[idx]
+            self.var_pt_q.set(f"{q:g}")
+            self.var_pt_dt.set(f"{dt:g}")
+        except Exception:
+            pass
+
+    def set_curve_points(self, points: list[list[float]], commit: bool = True) -> None:
+        cleaned: list[list[float]] = []
+        for pair in points:
+            q = float(pair[0])
+            dt = float(pair[1])
+            if abs(q) < 1e-12 and abs(dt) < 1e-12:
+                continue
+            if q <= 0.0 or dt <= 0.0:
+                raise ValueError(f"Q and dT must be positive (got Q={q}, dT={dt}).")
+            cleaned.append([q, dt])
+        cleaned.sort(key=lambda p: p[0])
+        for a, b in zip(cleaned, cleaned[1:]):
+            if abs(b[0] - a[0]) < 1e-9:
+                raise ValueError(f"Duplicate Q={a[0]} W in dT(Q) table.")
+        self._current_dt_vs_q = cleaned
+        self._refresh_curve_tree()
+        if commit and self._selected_pipe:
+            self._commit_current_pipe(refresh_tree=True)
+        self.update_live_preview()
+
+    def add_or_update_curve_point(self, q_val: float | None = None, dt_val: float | None = None) -> bool:
+        try:
+            q_str = str(q_val) if q_val is not None else self.var_pt_q.get().strip().replace(",", ".")
+            dt_str = str(dt_val) if dt_val is not None else self.var_pt_dt.get().strip().replace(",", ".")
+            q = float(q_str)
+            dt = float(dt_str)
+            if q <= 0.0 or dt <= 0.0:
+                raise ValueError("Both Q (W) and dT (K/°C) must be strictly positive (> 0).")
+        except Exception as exc:
+            self.var_status.set(f"Invalid point: {exc}")
+            if self.show_dialogs:
+                messagebox.showerror("Add / Update Point", str(exc), parent=self.root)
+            return False
+
+        updated = False
+        new_pts = []
+        for ex_q, ex_dt in self._current_dt_vs_q:
+            if abs(ex_q - q) < 1e-9:
+                new_pts.append([q, dt])
+                updated = True
+            else:
+                new_pts.append([ex_q, ex_dt])
+        if not updated:
+            new_pts.append([q, dt])
+        self.set_curve_points(new_pts, commit=True)
+        self.var_pt_q.set("")
+        self.var_pt_dt.set("")
+        self.var_status.set(f"{'Updated' if updated else 'Added'} point ({q:g} W, {dt:g} K).")
+        return True
+
+    def delete_selected_curve_point(self) -> None:
+        sel = self.tree_curve.selection()
+        if not sel:
+            return
+        try:
+            idx = int(sel[0])
+            removed = self._current_dt_vs_q.pop(idx)
+        except Exception:
+            return
+        self._refresh_curve_tree()
+        if self._selected_pipe:
+            self._commit_current_pipe(refresh_tree=True)
+        self.update_live_preview()
+        self.var_status.set(f"Deleted point ({removed[0]:g} W, {removed[1]:g} K).")
+
+    def clear_curve_points(self) -> None:
+        self._current_dt_vs_q = []
+        self._refresh_curve_tree()
+        if self._selected_pipe:
+            self._commit_current_pipe(refresh_tree=True)
+        self.update_live_preview()
+        self.var_status.set("Cleared dT(Q) curve points.")
+
+    def load_sample_curve(self) -> None:
+        self.set_curve_points(copy.deepcopy(SAMPLE_EMPIRICAL_POINTS), commit=True)
+        self.var_status.set(f"Loaded sample dT(Q) curve ({len(SAMPLE_EMPIRICAL_POINTS)} pts).")
+
+    def import_curve_file(self, path: str) -> int:
+        raw_bytes = open(path, "rb").read()
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+            try:
+                text = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise ValueError(f"Could not decode file {path!r}")
+        pts = hp.parse_dt_vs_q_text(text)
+        self.set_curve_points(pts, commit=True)
+        self.var_status.set(f"Imported {len(pts)} dT(Q) point(s) from {os.path.basename(path)}.")
+        return len(pts)
+
+    def import_curve_dialog(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Import dT(Q) Curve (CSV / TXT / TSV)",
+            initialdir=os.path.dirname(self.config_path) or _SCRIPT_DIR,
+            filetypes=[
+                ("Table files", "*.csv *.txt *.tsv"),
+                ("CSV files", "*.csv"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            self.import_curve_file(path)
+        except Exception as exc:
+            self.var_status.set(f"Import failed: {exc}")
+            if self.show_dialogs:
+                messagebox.showerror("Import dT(Q) Curve", f"Failed to import curve:\n{exc}", parent=self.root)
+
+    def paste_curve_text(self, text: str) -> int:
+        pts = hp.parse_dt_vs_q_text(text)
+        self.set_curve_points(pts, commit=True)
+        self.var_status.set(f"Pasted {len(pts)} dT(Q) point(s).")
+        return len(pts)
+
+    def paste_curve_from_clipboard(self) -> int:
+        try:
+            text = self.root.clipboard_get()
+        except Exception as exc:
+            msg = f"Clipboard is empty or unreadable: {exc}"
+            self.var_status.set(msg)
+            if self.show_dialogs:
+                messagebox.showerror("Paste Curve", msg, parent=self.root)
+            return 0
+        try:
+            return self.paste_curve_text(text)
+        except Exception as exc:
+            self.var_status.set(f"Paste failed: {exc}")
+            if self.show_dialogs:
+                messagebox.showerror("Paste Curve", f"Could not parse clipboard data:\n{exc}", parent=self.root)
+            return 0
 
     def _on_editor_changed(self) -> None:
         if self._loading_pipe:
@@ -1613,18 +1965,11 @@ class HPNetworkGUI:
         if self._selected_pipe not in pipes:
             return
 
-        dims, mats, inc_ax = self._collect_editor_dims_materials()
+        prev_raw = copy.deepcopy(pipes[self._selected_pipe])
         presets = self.cfg.get("presets") or {}
         preset_name = None if detach_preset else self.var_pipe_preset.get()
         if preset_name == self.NO_PRESET_LABEL or preset_name not in presets:
             preset_name = None
-
-        # Detach preset automatically if shape mismatches the preset's shape
-        if preset_name is not None:
-            p_shape = _pipe_shape((presets[preset_name] or {}).get("dims") or {})
-            if p_shape != _pipe_shape(dims):
-                preset_name = None
-                self.var_pipe_preset.set(self.NO_PRESET_LABEL)
 
         entry: dict[str, Any] = {"enabled": bool(self.var_pipe_enabled.get())}
 
@@ -1643,30 +1988,66 @@ class HPNetworkGUI:
         if ns:
             entry["named_selections"] = ns
 
-        if preset_name is not None:
-            entry["preset"] = preset_name
-            base = presets[preset_name]
-            base_dims = base.get("dims") or {}
-            diff_dims = {k: v for k, v in dims.items() if base_dims.get(k) != v}
-            if diff_dims:
-                entry["dims"] = diff_dims
+        if self._active_mode == "empirical":
+            # Preserve analytical keys when switching back later
+            for keep_k in ("dims", "materials", "include_axial_adiabatic"):
+                if keep_k in prev_raw:
+                    entry[keep_k] = prev_raw[keep_k]
 
-            base_mats = base.get("materials") or {}
-            diff_mats = {}
-            for k, v in mats.items():
-                if base_mats.get(k) != v:
-                    diff_mats[k] = v
-            if "fluid_k_points" in base_mats and "fluid_k_points" not in mats:
-                diff_mats["fluid_k_points"] = None
-            if diff_mats:
-                entry["materials"] = diff_mats
+            init_q_str = self.var_pipe_init_q.get().strip().replace(",", ".")
+            if init_q_str:
+                try:
+                    entry["initial_power"] = float(init_q_str)
+                except ValueError:
+                    entry["initial_power"] = init_q_str
 
-            if bool(base.get("include_axial_adiabatic", True)) != inc_ax:
-                entry["include_axial_adiabatic"] = inc_ax
+            pts = copy.deepcopy(self._current_dt_vs_q)
+            if preset_name is not None:
+                entry["preset"] = preset_name
+                base_pts = (presets[preset_name] or {}).get("dT_vs_Q") or []
+                if pts != base_pts:
+                    entry["dT_vs_Q"] = pts
+            else:
+                if pts:
+                    entry["dT_vs_Q"] = pts
         else:
-            entry["include_axial_adiabatic"] = inc_ax
-            entry["dims"] = dims
-            entry["materials"] = mats
+            # Preserve empirical keys when switching back later
+            for keep_k in ("dT_vs_Q", "initial_power"):
+                if keep_k in prev_raw:
+                    entry[keep_k] = prev_raw[keep_k]
+
+            dims, mats, inc_ax = self._collect_editor_dims_materials()
+            # Detach preset automatically if shape mismatches an analytical preset's shape
+            if preset_name is not None:
+                p_dims = (presets[preset_name] or {}).get("dims")
+                if p_dims and _pipe_shape(p_dims) != _pipe_shape(dims):
+                    preset_name = None
+                    self.var_pipe_preset.set(self.NO_PRESET_LABEL)
+
+            if preset_name is not None:
+                entry["preset"] = preset_name
+                base = presets[preset_name]
+                base_dims = base.get("dims") or {}
+                diff_dims = {k: v for k, v in dims.items() if base_dims.get(k) != v}
+                if diff_dims:
+                    entry["dims"] = diff_dims
+
+                base_mats = base.get("materials") or {}
+                diff_mats = {}
+                for k, v in mats.items():
+                    if base_mats.get(k) != v:
+                        diff_mats[k] = v
+                if "fluid_k_points" in base_mats and "fluid_k_points" not in mats:
+                    diff_mats["fluid_k_points"] = None
+                if diff_mats:
+                    entry["materials"] = diff_mats
+
+                if bool(base.get("include_axial_adiabatic", True)) != inc_ax:
+                    entry["include_axial_adiabatic"] = inc_ax
+            else:
+                entry["include_axial_adiabatic"] = inc_ax
+                entry["dims"] = dims
+                entry["materials"] = mats
 
         pipes[self._selected_pipe] = entry
         if refresh_tree:
@@ -1675,6 +2056,14 @@ class HPNetworkGUI:
     def _load_solver_fields_from_cfg(self) -> None:
         self._loading_pipe = True
         try:
+            mode = str(self.cfg.get("mode") or "analytical").strip().lower()
+            if mode not in ("analytical", "empirical"):
+                mode = "analytical"
+            self._active_mode = mode
+            self.var_mode.set(mode)
+            init_q = self.cfg.get("initial_power")
+            self.var_global_init_q.set("" if init_q is None else str(init_q))
+
             self.var_setup.set(str(self.cfg.get("setup") or "Setup1"))
             self.var_project.set(str(self.cfg.get("project") or ""))
             self.var_design.set(str(self.cfg.get("design") or ""))
@@ -1696,6 +2085,16 @@ class HPNetworkGUI:
             self._loading_pipe = False
 
     def _commit_solver_fields_to_cfg(self) -> None:
+        self.cfg["mode"] = self._active_mode
+        gq_str = self.var_global_init_q.get().strip().replace(",", ".")
+        if gq_str:
+            try:
+                self.cfg["initial_power"] = float(gq_str)
+            except ValueError:
+                self.cfg["initial_power"] = gq_str
+        else:
+            self.cfg["initial_power"] = None
+
         proj = self.var_project.get().strip()
         des = self.var_design.get().strip()
         self.cfg["project"] = proj if proj else None
@@ -1733,11 +2132,58 @@ class HPNetworkGUI:
         if not self._selected_pipe:
             self.var_preview_text.set("No pipe selected.")
             return
+        if self._active_mode == "empirical":
+            if not self._current_dt_vs_q:
+                self.var_preview_text.set(
+                    f"Pipe: {self._selected_pipe}   Mode: empirical (adiabatic OFF)\n"
+                    "No dT(Q) points configured yet. Add points, click 'Sample Curve', 'Paste (Excel)', or 'Import CSV'."
+                )
+                return
+            try:
+                pq_str = self.var_pipe_init_q.get().strip().replace(",", ".")
+                gq_str = self.var_global_init_q.get().strip().replace(",", ".")
+                q0_raw = pq_str or gq_str or None
+                temp_cfg = {
+                    "mode": "empirical",
+                    "initial_power": float(gq_str) if gq_str else None,
+                    "pipes": {
+                        self._selected_pipe: {
+                            "enabled": True,
+                            "dT_vs_Q": copy.deepcopy(self._current_dt_vs_q),
+                            "initial_power": float(q0_raw) if q0_raw else None,
+                        }
+                    },
+                }
+                active, _ = hp.normalize_pipe_configs(temp_cfg)
+                curve = hp.EmpiricalHeatPipeCurve(active[self._selected_pipe])
+                s = curve.summary(curve.initial_power)
+                mono_note = "" if curve.strictly_increasing_dt else "   [warn: dT not strictly increasing]"
+                samples = sorted({curve.q_min, curve.initial_power, curve.q_max})
+                sample_str = "   |   ".join(
+                    f"Q={q:.1f}W -> dT={curve.delta_t(q):.2f}K, R={_fmt_sci(curve.r_total(q))} K/W"
+                    for q in samples
+                )
+                lines = [
+                    f"Pipe: {self._selected_pipe}   Mode: empirical (Evap <-> Core <-> Cond, adiabatic OFF)   "
+                    f"Points: {s['n_points']}{mono_note}",
+                    f"Power range: Q = {s['Q_min']:.2f} .. {s['Q_max']:.2f} W   |   "
+                    f"R_tot range: {_fmt_sci(s['R_min'])} .. {_fmt_sci(s['R_max'])} K/W",
+                    f"Initial Q0 = {s['Q_eval']:.2f} W   ->   dT(Q0) = {s['dT_eval']:.3f} K   |   "
+                    f"R_tot(Q0) = {_fmt_sci(s['R_tot'])} K/W",
+                    f"Curve check: {sample_str}",
+                    "Note: R_evap and R_cond are split automatically by CAD section areas (R_evap + R_cond = R_tot).",
+                ]
+                self.var_preview_text.set("\n".join(lines))
+            except Exception as exc:
+                self.var_preview_text.set(f"[Invalid empirical curve] {exc}")
+            return
+
         try:
             dims, mats, inc_ax = self._collect_editor_dims_materials()
             t_str = self.var_pipe_init_t.get().strip() or self.var_global_init_t.get().strip() or "350"
             t_eval = hp.to_kelvin(t_str)
             temp_cfg = {
+                "mode": "analytical",
                 "initial_temperature": t_eval,
                 "pipes": {
                     self._selected_pipe: {
@@ -1783,21 +2229,27 @@ class HPNetworkGUI:
             idx += 1
         return f"{base}{idx}"
 
+    def _default_new_pipe_entry(self) -> dict[str, Any]:
+        presets = self.cfg.get("presets") or {}
+        if self._active_mode == "empirical":
+            emp_preset = next((k for k, v in presets.items() if (v or {}).get("dT_vs_Q")), None)
+            if emp_preset:
+                return {"preset": emp_preset, "enabled": True}
+            return {"enabled": True, "dT_vs_Q": copy.deepcopy(SAMPLE_EMPIRICAL_POINTS)}
+        ana_preset = next((k for k, v in presets.items() if (v or {}).get("dims")), None)
+        if ana_preset:
+            return {"preset": ana_preset, "enabled": True}
+        return {
+            "enabled": True,
+            "include_axial_adiabatic": True,
+            "dims": copy.deepcopy(DEFAULT_ROUNDED_RECT_DIMS),
+            "materials": copy.deepcopy(MATERIAL_TEMPLATES["Copper + Water (273-373 K)"]),
+        }
+
     def add_pipe(self) -> None:
         self._commit_current_pipe(refresh_tree=True)
         name = self._next_pipe_name("HP")
-        presets = self.cfg.get("presets") or {}
-        if presets:
-            first_preset = next(iter(presets.keys()))
-            new_pipe: dict[str, Any] = {"preset": first_preset, "enabled": True}
-        else:
-            new_pipe = {
-                "enabled": True,
-                "include_axial_adiabatic": True,
-                "dims": copy.deepcopy(DEFAULT_ROUNDED_RECT_DIMS),
-                "materials": copy.deepcopy(MATERIAL_TEMPLATES["Copper + Water (273-373 K)"]),
-            }
-        self.cfg.setdefault("pipes", {})[name] = new_pipe
+        self.cfg.setdefault("pipes", {})[name] = self._default_new_pipe_entry()
         self._refresh_pipes_tree(select_name=name)
         self.var_status.set(f"Added pipe '{name}'.")
 
@@ -1878,16 +2330,24 @@ class HPNetworkGUI:
         if not target or target == self.NO_PRESET_LABEL:
             self.create_preset_dialog()
             return
-        dims, mats, inc_ax = self._collect_editor_dims_materials()
-        self.cfg.setdefault("presets", {})[target] = {
-            "include_axial_adiabatic": inc_ax,
-            "dims": copy.deepcopy(dims),
-            "materials": copy.deepcopy(mats),
-        }
+        presets = self.cfg.setdefault("presets", {})
+        if self._active_mode == "empirical":
+            existing = copy.deepcopy(presets.get(target) or {})
+            existing["dT_vs_Q"] = copy.deepcopy(self._current_dt_vs_q)
+            presets[target] = existing
+            msg = f"Saved dT(Q) curve ({len(self._current_dt_vs_q)} pts) to preset '{target}'."
+        else:
+            dims, mats, inc_ax = self._collect_editor_dims_materials()
+            existing = copy.deepcopy(presets.get(target) or {})
+            existing["include_axial_adiabatic"] = inc_ax
+            existing["dims"] = copy.deepcopy(dims)
+            existing["materials"] = copy.deepcopy(mats)
+            presets[target] = existing
+            msg = f"Saved geometry & materials to preset '{target}'."
         self._refresh_preset_combo_values()
         self.var_pipe_preset.set(target)
         self._commit_current_pipe(refresh_tree=True)
-        self.var_status.set(f"Saved geometry & materials to preset '{target}'.")
+        self.var_status.set(msg)
 
     def create_preset_dialog(self, preset_name: str | None = None) -> None:
         if not self._selected_pipe:
@@ -1921,8 +2381,6 @@ class HPNetworkGUI:
             return 0
 
         pipes = self.cfg.setdefault("pipes", {})
-        presets = self.cfg.get("presets") or {}
-        default_preset = next(iter(presets.keys()), None)
 
         added = 0
         updated = 0
@@ -1932,15 +2390,7 @@ class HPNetworkGUI:
                 pipes[hp_name]["named_selections"] = dict(sec_map)
                 updated += 1
             else:
-                if default_preset:
-                    entry: dict[str, Any] = {"preset": default_preset, "enabled": True}
-                else:
-                    entry = {
-                        "enabled": True,
-                        "include_axial_adiabatic": True,
-                        "dims": copy.deepcopy(DEFAULT_ROUNDED_RECT_DIMS),
-                        "materials": copy.deepcopy(MATERIAL_TEMPLATES["Copper + Water (273-373 K)"]),
-                    }
+                entry = self._default_new_pipe_entry()
                 entry["named_selections"] = dict(sec_map)
                 pipes[hp_name] = entry
                 added += 1
@@ -1960,6 +2410,7 @@ class HPNetworkGUI:
         self.var_config_label.set(os.path.basename(self.config_path))
         self._selected_pipe = None
         self._load_solver_fields_from_cfg()
+        self._apply_mode_visibility()
         self._refresh_preset_combo_values()
         self._refresh_pipes_tree(select_first=True)
         self._load_existing_summary_csv()
@@ -2035,15 +2486,19 @@ class HPNetworkGUI:
         n_conv = 0
         tot_qe = tot_qa = tot_qc = 0.0
         n_rev = 0
+        n_dryout = 0
 
         for r in rows:
             conv = str(r.get("converged", "")).lower() in ("true", "1", "yes")
             meas = str(r.get("measured", "")).lower() in ("true", "1", "yes")
             rev = str(r.get("reverse_flow", "")).lower() in ("true", "1", "yes")
+            dry = str(r.get("over_qmax", "")).lower() in ("true", "1", "yes")
             if conv:
                 n_conv += 1
             if rev:
                 n_rev += 1
+            if dry:
+                n_dryout += 1
             if meas:
                 try:
                     tot_qe += float(r.get("Q_evap_W") or 0.0)
@@ -2052,7 +2507,7 @@ class HPNetworkGUI:
                 except (TypeError, ValueError):
                     pass
 
-            tags = ("reverse",) if rev else ()
+            tags = ("reverse",) if rev else (("dryout",) if dry else ())
             self.tree_results.insert(
                 "",
                 "end",
@@ -2074,9 +2529,10 @@ class HPNetworkGUI:
             )
 
         rev_note = f"  |  ⚠ Reverse flow: {n_rev}" if n_rev else ""
+        dry_note = f"  |  ⚠ Q > Q_max (dryout): {n_dryout}" if n_dryout else ""
         self.var_ensemble_summary.set(
             f"Active pipes: {len(rows)}   |   Converged: {n_conv}/{len(rows)}   |   "
-            f"ΣQ_evap = {tot_qe:.2f} W, ΣQ_adiab = {tot_qa:+.2f} W, ΣQ_cond = {tot_qc:.2f} W{rev_note}"
+            f"ΣQ_evap = {tot_qe:.2f} W, ΣQ_adiab = {tot_qa:+.2f} W, ΣQ_cond = {tot_qc:.2f} W{rev_note}{dry_note}"
         )
 
     def _load_existing_summary_csv(self) -> None:
@@ -2133,9 +2589,13 @@ class HPNetworkGUI:
             self.sync_all_to_cfg()
             cfg_snapshot = copy.deepcopy(self.cfg)
             # Validate config & physics before connecting to AEDT
+            mode = hp.get_calc_mode(cfg_snapshot)
             active_pipes, _ = hp.normalize_pipe_configs(cfg_snapshot)
             for hp_name, pcfg in active_pipes.items():
-                hp.HeatPipeResistance(pcfg)
+                if mode == "empirical":
+                    hp.EmpiricalHeatPipeCurve(pcfg)
+                else:
+                    hp.HeatPipeResistance(pcfg)
         except Exception as exc:
             self.var_status.set(f"Configuration error: {exc}")
             if self.show_dialogs:

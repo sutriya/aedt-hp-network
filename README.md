@@ -141,6 +141,46 @@ Shared pipe templates live under `presets` (and/or `defaults`). Each entry in
 - Circular pipes continue to work identically via `r_wall_out`, `r_wall_in`,
   `r_vapor`.
 
+## Empirical `dT(Q)` Curve Mode (`"mode": "empirical"`)
+
+When experimental surface temperature-drop measurements
+$\Delta T_{\text{surf}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{cond}}$
+are available for the real heat pipes, set `"mode": "empirical"` globally (one
+mode applies to all pipes in the run). All analytical geometry/material
+calculations and the adiabatic section are disabled so resistances are never
+double-counted:
+
+- **2-section star topology (`Evap ↔ Core ↔ Cond`)**: only `Evap` and `Cond`
+  Named Selections are resolved (`Adiab` is disabled and `Q_adiab = 0`). The
+  total empirical resistance $R_{\text{tot}}(Q) = \Delta T_{\text{exp}}(Q)/Q$ is
+  split inversely by CAD section areas ($R_{\text{evap}} + R_{\text{cond}} = R_{\text{tot}}$)
+  and parallel-weighted across faces.
+- **Origin anchoring & dryout protection**: the curve is anchored at $(0, 0)$
+  so $R(Q \le Q_1) = \Delta T_1 / Q_1$ stays finite as $Q \to 0$. Above
+  $Q_{\max}$, $\Delta T(Q)$ extrapolates with a non-decreasing dryout slope and
+  flags `over_qmax = True` (`⚠ Q > Q_max (dryout)`) in the log, CSV, and GUI.
+- **Stabilized iteration**: each iteration updates $R_{\text{tot}}$ using the
+  geometric mean of power-based $R(|Q|)$ and $\Delta T$-based
+  $|\Delta T|/Q_{\text{exp}}(|\Delta T|)$ lookups (plus optional `relaxation`)
+  to prevent limit-cycle oscillations on steep dryout knees.
+- **Table & import formats**: define `"dT_vs_Q": [[Q_W, dT_K], ...]` in JSON
+  presets/pipes, edit points directly in the GUI, or use **Import CSV / TXT**
+  and **Paste (Excel)** (supports `,`, `;`, tab delimiters and comma decimals
+  from Russian-locale Excel).
+
+```json
+"mode": "empirical",
+"initial_power": 25.0,
+"presets": {
+  "exp_sample_50w": {
+    "dT_vs_Q": [[5.0, 0.75], [15.0, 2.10], [30.0, 4.20], [45.0, 6.80], [55.0, 16.50]]
+  }
+},
+"pipes": {
+  "HP1": { "preset": "exp_sample_50w", "enabled": true }
+}
+```
+
 ## GUI Toolkit (`hp_network_gui.py`)
 
 `hp_network_gui.py` provides a native Ansys-themed desktop interface built with
@@ -160,16 +200,20 @@ toggle, no extra pip packages required).
   (loads setups and Named Selections without freezing the UI), **Load JSON** /
   **Save JSON** (`hp_config.json`), and a Light/Dark theme switcher.
 - **Tab 1 — Pipes & Geometry**:
+  - Choose the global **Calculation Mode** (`Analytical (Geometry & Materials)`
+    or `Empirical Curve dT(Q) [Adiabatic OFF]`) once for all pipes in the run.
   - Manage multiple pipes (`+ Add`, `Clone`, `Delete`, `Enable / Disable`) or
     click **Auto-detect NS** to discover pipes automatically from AEDT Named
     Selections matching `ns_pattern`.
-  - Switch between **Rounded Rect (CFD Box)** and **Circular** cross-sections,
-    assign/edit reusable **Presets**, apply built-in working-fluid material
-    templates (Copper+Water, Aluminum+Ammonia, SS316+Sodium), and pick Named
-    Selections from dropdowns populated by AEDT.
-  - **Live Physics Preview** recalculates `k_eff`, `R_evap`, `R_adiab`,
-    `R_cond`, `R_wall_ax`, `R_wick_ax`, `P_real/P_cad`, and `A_wall/A_wick` as
-    you type.
+  - In **Analytical** mode: switch between **Rounded Rect (CFD Box)** and
+    **Circular** cross-sections, assign/edit reusable **Presets**, apply
+    built-in working-fluid material templates (Copper+Water, Aluminum+Ammonia,
+    SS316+Sodium), and pick Named Selections from dropdowns populated by AEDT.
+  - In **Empirical** mode: build or edit `(Q [W], dT [K/°C])` curves directly in
+    the table, **Import CSV / TXT**, or **Paste (Excel)** straight from the
+    clipboard, and save curves to reusable presets.
+  - **Live Physics Preview** recalculates resistances (or empirical curve
+    `R_tot(Q)` range and `Q0` operating point) live as you edit.
 - **Tab 2 — Solver & Output**: select the Icepak setup, optional project/design,
   global initial temperature, `ns_pattern`, coupled convergence controls
   (`n_max_iter`, `dT_tol`, `dQ_tol`, `relaxation`, `rebuild_dT_min`), and CSV
@@ -194,6 +238,8 @@ To build the networks without solving, set `"build_only": true` in
 
 ## Configuration reference (see `hp_config.json`)
 
+- `mode` — global calculation mode for all pipes: `"analytical"` (default) or
+  `"empirical"`.
 - `project`, `design`, `setup` — optional project/design selection in the
   active AEDT window (`null` uses the currently active ones) and setup name.
 - `build_only` — if `true`, builds networks and saves without solving.
@@ -201,7 +247,9 @@ To build the networks without solving, set `"build_only": true` in
   (default `false` to avoid AEDT `.asol_priv.semaphore` lock contention during
   interactive sessions).
 - `initial_temperature` (K) — global first-guess working-fluid temperature
-  (can also be overridden per pipe).
+  (analytical mode; can also be overridden per pipe).
+- `initial_power` (W) — optional global initial power guess $Q_0$ for iteration 1
+  in empirical mode (`null` defaults to midrange `0.5 * (Q_min + Q_max)`).
 - `ns_pattern` — naming pattern for auto-resolving Named Selections
   (default `"NS_{SEC}_{PIPE}"`; supports `{PIPE}`, `{pipe}`, `{SEC}`, `{sec}`).
 - `convergence`:
@@ -221,7 +269,7 @@ To build the networks without solving, set `"build_only": true` in
   `(iter, pipe)`): `measured`, `converged`, `T_evap_K`, `T_adiab_K`,
   `T_cond_K`, `T_vapor_K`, `T_vapor_C`, `Q_evap_W`, `Q_adiab_W`, `Q_cond_W`,
   `R_evap_KW`, `R_cond_KW`, `k_eff`, `dT_K`, `dQ_W`.
-- `results/pipes_summary.csv` — final per-pipe summary: `shape`, `measured`,
-  `converged`, `reverse_flow`, temperatures in °C/K, `Q_evap_W`, `Q_adiab_W`,
-  `Q_cond_W`, effective thermal resistance `R_eff_KW`, component resistances,
-  and `k_eff`.
+- `results/pipes_summary.csv` — final per-pipe summary: `shape` (or
+  `"empirical"`), `measured`, `converged`, `reverse_flow`, `over_qmax`,
+  temperatures in °C/K, `Q_evap_W`, `Q_adiab_W`, `Q_cond_W`, effective thermal
+  resistance `R_eff_KW`, component resistances, `k_eff`, and `Q_max_W`.

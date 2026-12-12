@@ -462,6 +462,245 @@ class HeatPipeResistance:
 
 
 # ---------------------------------------------------------------------------
+# Empirical dT(Q) characteristic curve model (adiabatic disabled)
+# ---------------------------------------------------------------------------
+
+
+def parse_dt_vs_q_text(text: str) -> list[list[float]]:
+    """Parse a 2-column ``(Q [W], dT [K or C])`` table from CSV, TSV, or Excel clipboard text.
+
+    Supports:
+    - Semicolon-delimited CSV with comma decimals (e.g. Russian Excel ``15,0; 2,25``)
+    - Tab-delimited clipboard paste with comma or dot decimals (``15,0\\t2,25``)
+    - Standard comma-delimited CSV (``15.0, 2.25``) or whitespace-separated pairs
+    - Optional header rows before numeric data and ``#`` comment lines
+    - Optional ``(0, 0)`` origin row (automatically dropped; curve is anchored at ``(0, 0)``)
+    """
+    cleaned = str(text or "").lstrip("\ufeff")
+    parsed: list[tuple[float, float]] = []
+    started_data = False
+
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        if ";" in line:
+            toks = [t.strip().replace(",", ".") for t in line.split(";")]
+        elif "\t" in line:
+            toks = [t.strip().replace(",", ".") for t in line.split("\t")]
+        elif "," in line:
+            toks = [t.strip() for t in line.split(",")]
+        else:
+            toks = line.split()
+
+        while toks and toks[-1] == "":
+            toks.pop()
+
+        if len(toks) < 2:
+            if not started_data:
+                continue
+            raise ValueError(f"Cannot parse dT(Q) row (expected 2 columns): {raw_line!r}")
+
+        try:
+            q_val = float(toks[0])
+            dt_val = float(toks[1])
+        except ValueError:
+            if not started_data:
+                continue
+            raise ValueError(f"Cannot parse dT(Q) row: {raw_line!r}") from None
+
+        started_data = True
+        if abs(q_val) < 1e-12 and abs(dt_val) < 1e-12:
+            continue
+        if q_val <= 0.0 or dt_val <= 0.0:
+            raise ValueError(
+                f"dT(Q) points must have Q > 0 and dT > 0 (got Q={q_val}, dT={dt_val}). "
+                "Start the table at the first measured Q > 0 (origin (0, 0) is implicit)."
+            )
+        parsed.append((q_val, dt_val))
+
+    if not parsed:
+        raise ValueError("No valid (Q, dT) data rows found.")
+
+    parsed.sort(key=lambda pair: pair[0])
+    for (q1, _), (q2, _) in zip(parsed, parsed[1:]):
+        if abs(q2 - q1) < 1e-9:
+            raise ValueError(f"Duplicate Q={q1} W in dT(Q) table.")
+
+    return [[q, dt] for q, dt in parsed]
+
+
+class EmpiricalHeatPipeCurve:
+    """Empirical heat-pipe resistance model defined by measured surface ``dT(Q)`` points.
+
+    The curve is anchored at ``(0, 0)`` so ``R_tot(Q) = dT_1 / Q_1`` for ``0 <= |Q| <= Q_1``,
+    piecewise-linear in ``dT(|Q|)`` across ``[Q_1, Q_max]``, and linearly extrapolated
+    with a non-decreasing resistance slope above ``Q_max`` (dryout region).
+    """
+
+    def __init__(self, cfg: dict):
+        raw_pts = cfg.get("dT_vs_Q")
+        if not raw_pts or not isinstance(raw_pts, (list, tuple)):
+            raise ValueError("Empirical mode requires a non-empty 'dT_vs_Q' list of [Q_W, dT_K] points.")
+
+        pts: list[tuple[float, float]] = []
+        for idx, pair in enumerate(raw_pts):
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                raise ValueError(f"dT_vs_Q entry #{idx + 1} must be a [Q_W, dT_K] pair, got {pair!r}")
+            q_val = float(pair[0])
+            dt_val = float(pair[1])
+            if abs(q_val) < 1e-12 and abs(dt_val) < 1e-12:
+                continue
+            if q_val <= 0.0 or dt_val <= 0.0:
+                raise ValueError(
+                    f"dT_vs_Q points must have Q > 0 and dT > 0 (got Q={q_val}, dT={dt_val})."
+                )
+            pts.append((q_val, dt_val))
+
+        if not pts:
+            raise ValueError("dT_vs_Q must contain at least one point with Q > 0 and dT > 0.")
+
+        pts.sort(key=lambda pair: pair[0])
+        for (q1, _), (q2, _) in zip(pts, pts[1:]):
+            if abs(q2 - q1) < 1e-9:
+                raise ValueError(f"Duplicate Q={q1} W in dT_vs_Q table.")
+
+        self.shape = "empirical"
+        self.points: list[tuple[float, float]] = pts
+        self.q_min = pts[0][0]
+        self.q_max = pts[-1][0]
+        self.dt_min = pts[0][1]
+        self.dt_max = pts[-1][1]
+        self.strictly_increasing_dt = all(b[1] > a[1] for a, b in zip(pts, pts[1:]))
+
+        secant_last = self.dt_max / self.q_max
+        if len(pts) >= 2:
+            q_prev, dt_prev = pts[-2]
+            self._slope_last = max((self.dt_max - dt_prev) / (self.q_max - q_prev), secant_last)
+        else:
+            self._slope_last = secant_last
+
+        default_q0 = 0.5 * (self.q_min + self.q_max)
+        init_q = cfg.get("initial_power")
+        if init_q is not None and str(init_q).strip() != "":
+            q0 = float(init_q)
+            if q0 <= 0.0:
+                raise ValueError(f"initial_power must be positive, got {q0}")
+            self.initial_power = q0
+        else:
+            self.initial_power = default_q0
+
+    def delta_t(self, q: float) -> float:
+        """Return curve surface temperature drop ``dT(|Q|)`` [K] for power ``q`` [W]."""
+        q_abs = abs(float(q))
+        if q_abs <= self.q_min:
+            return (self.dt_min / self.q_min) * q_abs
+        if q_abs >= self.q_max:
+            return self.dt_max + self._slope_last * (q_abs - self.q_max)
+        for (q0, dt0), (q1, dt1) in zip(self.points, self.points[1:]):
+            if q0 <= q_abs <= q1:
+                return dt0 + (dt1 - dt0) * (q_abs - q0) / (q1 - q0)
+        return self.dt_max
+
+    def r_total(self, q: float) -> float:
+        """Return total pipe thermal resistance ``R_tot(|Q|) = dT(|Q|)/|Q|`` [K/W]."""
+        q_abs = abs(float(q))
+        if q_abs <= self.q_min:
+            return max(self.dt_min / self.q_min, 1e-7)
+        return max(self.delta_t(q_abs) / q_abs, 1e-7)
+
+    def q_from_delta_t(self, dt: float) -> float:
+        """Inverse lookup ``Q(|dT|)`` [W] along a strictly increasing ``dT(Q)`` curve."""
+        dt_abs = abs(float(dt))
+        if dt_abs <= self.dt_min:
+            return self.q_min * (dt_abs / self.dt_min)
+        if dt_abs >= self.dt_max:
+            return self.q_max + (dt_abs - self.dt_max) / self._slope_last
+        for (q0, dt0), (q1, dt1) in zip(self.points, self.points[1:]):
+            if dt0 <= dt_abs <= dt1:
+                if dt1 == dt0:
+                    return q0
+                return q0 + (q1 - q0) * (dt_abs - dt0) / (dt1 - dt0)
+        return self.q_max
+
+    def _solve_load_line_r(self, dt_open: float, r_ext: float) -> float:
+        """Intersect ``dT_curve(q) = dt_open - r_ext * q`` for ``q > 0`` via bisection."""
+        def f(q: float) -> float:
+            return self.delta_t(q) + r_ext * q - dt_open
+
+        if r_ext > 0.0:
+            q_hi = max(dt_open / r_ext, self.q_min)
+        else:
+            q_hi = max(self.q_max, self.q_min)
+        while f(q_hi) < 0.0:
+            q_hi *= 2.0
+            if q_hi > 1e9:
+                break
+
+        q_lo = 0.0
+        for _ in range(60):
+            q_mid = 0.5 * (q_lo + q_hi)
+            if f(q_mid) < 0.0:
+                q_lo = q_mid
+            else:
+                q_hi = q_mid
+        return self.r_total(0.5 * (q_lo + q_hi))
+
+    def r_target(
+        self,
+        q_cfd: float,
+        dt_cfd: float,
+        prev_q: float | None = None,
+        prev_dt: float | None = None,
+    ) -> float:
+        """Return stabilized next target resistance using 2-point CFD load-line intersection when available."""
+        q1 = abs(float(q_cfd))
+        dt1 = abs(float(dt_cfd))
+
+        if prev_q is not None and prev_dt is not None and self.strictly_increasing_dt and dt1 > 1e-12:
+            q0 = abs(float(prev_q))
+            dt0 = abs(float(prev_dt))
+            dq = q1 - q0
+            ddt = dt1 - dt0
+            q_ref = max(q0, q1, 1e-9)
+            dt_ref = max(dt0, dt1, 1e-9)
+            if abs(dq) <= 1e-7 * q_ref and abs(ddt) > 1e-7 * dt_ref:
+                return self.r_total(q1)
+            if abs(ddt) <= 1e-7 * dt_ref and abs(dq) > 1e-7 * q_ref:
+                return self._solve_load_line_r(dt1, 0.0)
+            if dq * ddt < 0.0:
+                r_ext = -ddt / dq
+                dt_open = dt1 + r_ext * q1
+                if dt_open > 0.0:
+                    return self._solve_load_line_r(dt_open, r_ext)
+
+        r_q = self.r_total(q1)
+        if not self.strictly_increasing_dt or dt1 <= 1e-12:
+            return r_q
+        if dt1 <= self.dt_min:
+            r_dt = max(self.dt_min / self.q_min, 1e-7)
+        else:
+            q_inv = self.q_from_delta_t(dt1)
+            r_dt = max(dt1 / q_inv, 1e-7) if q_inv > 1e-12 else r_q
+        return max(math.sqrt(r_q * r_dt), 1e-7)
+
+    def summary(self, q_eval: float) -> dict:
+        r_vals = [dt / q for q, dt in self.points]
+        return {
+            "shape": "empirical",
+            "Q_eval": abs(float(q_eval)),
+            "dT_eval": self.delta_t(q_eval),
+            "R_tot": self.r_total(q_eval),
+            "Q_min": self.q_min,
+            "Q_max": self.q_max,
+            "R_min": min(r_vals),
+            "R_max": max(r_vals),
+            "n_points": len(self.points),
+        }
+
+
+# ---------------------------------------------------------------------------
 # Geometry / named-selection handling
 # ---------------------------------------------------------------------------
 
@@ -821,6 +1060,74 @@ def build_pipe_network(
     return net
 
 
+def compute_empirical_resistances(
+    r_tot: float,
+    sec_areas: dict[str, dict[int, float]],
+) -> dict:
+    """Split total empirical resistance ``r_tot`` [K/W] inversely by Evap/Cond CAD areas.
+
+    Guarantees ``R_evap + R_cond == r_tot`` and parallel per-face area splitting so
+    no internal pipe dimensions are needed in empirical mode. Adiabatic is disabled.
+    """
+    r_tot = max(float(r_tot), 1e-7)
+    evap_faces = sec_areas["Evap"]
+    cond_faces = sec_areas["Cond"]
+    a_evap = sum(evap_faces.values())
+    a_cond = sum(cond_faces.values())
+    if a_evap <= 0.0 or a_cond <= 0.0:
+        raise ValueError("Empirical network requires positive total CAD face area on both Evap and Cond.")
+
+    alpha_evap = a_cond / (a_evap + a_cond)
+    alpha_cond = a_evap / (a_evap + a_cond)
+    r_evap = max(alpha_evap * r_tot, 1e-7)
+    r_cond = max(alpha_cond * r_tot, 1e-7)
+
+    evap_links = {fid: max(r_evap * (a_evap / area), 1e-7) for fid, area in evap_faces.items()}
+    cond_links = {fid: max(r_cond * (a_cond / area), 1e-7) for fid, area in cond_faces.items()}
+    return {
+        "R_tot": r_evap + r_cond,
+        "R_evap": r_evap,
+        "R_cond": r_cond,
+        "evap_links": evap_links,
+        "cond_links": cond_links,
+    }
+
+
+def build_empirical_pipe_network(
+    ipk,
+    hp_name: str,
+    sec_areas: dict[str, dict[int, float]],
+    r_tot: float,
+):
+    """Build an unpushed 2-section star ``NetworkObject`` (``Evap <-> Core <-> Cond``)."""
+    er = compute_empirical_resistances(r_tot, sec_areas)
+    net = ipk.create_network_object(name=hp_name, props={"Nodes": {}, "Links": {}})
+
+    for fid in er["evap_links"]:
+        net.add_face_node(fid, name=f"{hp_name}_EvapFace_f{fid}", thermal_resistance="NoResistance")
+    for fid in er["cond_links"]:
+        net.add_face_node(fid, name=f"{hp_name}_CondFace_f{fid}", thermal_resistance="NoResistance")
+
+    core_node = f"{hp_name}_Core"
+    net.add_internal_node(core_node, power="0W")
+
+    for fid, r_link in er["evap_links"].items():
+        net.add_link(
+            f"{hp_name}_EvapFace_f{fid}",
+            core_node,
+            f"{r_link:.6e}cel_per_w",
+            name=f"{hp_name}_R_Face{fid}_CoreEvap",
+        )
+    for fid, r_link in er["cond_links"].items():
+        net.add_link(
+            f"{hp_name}_CondFace_f{fid}",
+            core_node,
+            f"{r_link:.6e}cel_per_w",
+            name=f"{hp_name}_R_Face{fid}_CoreCond",
+        )
+    return net
+
+
 # ---------------------------------------------------------------------------
 # Post-processing (area-averaged face temperatures) & Kirchhoff state solver
 # ---------------------------------------------------------------------------
@@ -1081,6 +1388,43 @@ def compute_pipe_state(
     }
 
 
+def compute_empirical_pipe_state(
+    section_temps: dict[str, float | None],
+    sec_areas: dict[str, dict[int, float]],
+    r_built: float,
+    t_fallback: float = 300.0,
+) -> dict:
+    """Recover ``T_core`` and ``Q`` on the 2-section ``Evap <-> Core <-> Cond`` network."""
+    t_e_raw = section_temps.get("T_evap")
+    t_c_raw = section_temps.get("T_cond")
+    if t_e_raw is None or t_c_raw is None:
+        return {
+            "T_vapor": t_fallback,
+            "Q_evap": 0.0,
+            "Q_adiab": 0.0,
+            "Q_cond": 0.0,
+            "Q_pipe": 0.0,
+            "measured": False,
+        }
+
+    t_e = to_kelvin(t_e_raw)
+    t_c = to_kelvin(t_c_raw)
+    er = compute_empirical_resistances(r_built, sec_areas)
+    r_e = er["R_evap"]
+    r_c = er["R_cond"]
+    r_tot = er["R_tot"]
+    t_core = (r_c * t_e + r_e * t_c) / r_tot
+    q = (t_e - t_c) / r_tot
+    return {
+        "T_vapor": t_core,
+        "Q_evap": q,
+        "Q_adiab": 0.0,
+        "Q_cond": q,
+        "Q_pipe": q,
+        "measured": True,
+    }
+
+
 def log_csv(path: str, rows: list[dict]) -> None:
     if not rows:
         return
@@ -1118,17 +1462,32 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+def get_calc_mode(cfg: dict) -> str:
+    """Return validated global calculation mode: ``'analytical'`` or ``'empirical'``."""
+    mode = str(cfg.get("mode") or "analytical").strip().lower()
+    if mode not in ("analytical", "empirical"):
+        raise ValueError(f"Unknown mode {mode!r}; expected 'analytical' or 'empirical'.")
+    return mode
+
+
 def normalize_pipe_configs(cfg: dict) -> tuple[dict[str, dict], list[str]]:
-    """Expand ``defaults``, ``presets``, ``ns_pattern``, and ``enabled`` flags.
+    """Expand ``defaults``, ``presets``, ``ns_pattern``, ``mode``, and ``enabled`` flags.
 
     Returns ``(active_pipes, disabled_pipes)`` where each entry in
     ``active_pipes`` is a fully resolved pipe config dict ready for
-    ``HeatPipeResistance`` and ``resolve_pipe_geometry``.
+    ``HeatPipeResistance`` / ``EmpiricalHeatPipeCurve`` and ``resolve_pipe_geometry``.
     """
+    mode = get_calc_mode(cfg)
     presets = cfg.get("presets") or {}
     defaults = cfg.get("defaults") or {}
     global_init_t = to_kelvin(cfg.get("initial_temperature", 300.0))
     global_pattern = cfg.get("ns_pattern", "NS_{SEC}_{PIPE}")
+    raw_global_init_q = cfg.get("initial_power")
+    global_init_q: float | None = None
+    if raw_global_init_q is not None and str(raw_global_init_q).strip() != "":
+        global_init_q = float(raw_global_init_q)
+        if global_init_q <= 0.0:
+            raise ValueError(f"initial_power must be positive, got {global_init_q}")
 
     active_pipes: dict[str, dict] = {}
     disabled_pipes: list[str] = []
@@ -1146,12 +1505,27 @@ def normalize_pipe_configs(cfg: dict) -> tuple[dict[str, dict], list[str]]:
             disabled_pipes.append(hp_name)
             continue
 
+        merged["mode"] = mode
         merged["initial_temperature"] = to_kelvin(merged.get("initial_temperature", global_init_t))
 
         pattern = merged.get("ns_pattern", global_pattern)
         ns = dict(merged.get("named_selections") or {})
         auto_adiab = False
-        for sec in ("evap", "adiab", "cond"):
+        if mode == "empirical":
+            ns.pop("adiab", None)
+            sections_to_expand = ("evap", "cond")
+            raw_pq = merged.get("initial_power", global_init_q)
+            if raw_pq is not None and str(raw_pq).strip() != "":
+                pq_val = float(raw_pq)
+                if pq_val <= 0.0:
+                    raise ValueError(f"{hp_name}: initial_power must be positive, got {pq_val}")
+                merged["initial_power"] = pq_val
+            else:
+                merged["initial_power"] = None
+        else:
+            sections_to_expand = ("evap", "adiab", "cond")
+
+        for sec in sections_to_expand:
             if sec not in ns and pattern:
                 ns[sec] = pattern.format(
                     PIPE=hp_name,
@@ -1323,6 +1697,7 @@ def run(
             build_only = bool(cfg.get("build_only", False))
         save_project_on_finish = bool(cfg.get("save_project", False))
 
+        mode = get_calc_mode(cfg)
         active_pipes, disabled_pipes = normalize_pipe_configs(cfg)
 
         _log("[attach] connecting to the active Icepak design ...")
@@ -1333,7 +1708,7 @@ def run(
             close_on_exit=False,
         )
         try:
-            _log(f"[attach] connected to project={ipk.project_name!r} design={ipk.design_name!r}")
+            _log(f"[attach] connected to project={ipk.project_name!r} design={ipk.design_name!r} mode={mode!r}")
             _warn_if_stale_asol_semaphore(ipk)
 
             for hp_name in disabled_pipes:
@@ -1349,7 +1724,13 @@ def run(
                 _log("[done] no enabled pipes in config; nothing to build or solve.")
                 return []
 
-            res_models = {hp_name: HeatPipeResistance(pcfg) for hp_name, pcfg in active_pipes.items()}
+            res_models: dict[str, HeatPipeResistance] = {}
+            emp_models: dict[str, EmpiricalHeatPipeCurve] = {}
+            if mode == "empirical":
+                emp_models = {hp_name: EmpiricalHeatPipeCurve(pcfg) for hp_name, pcfg in active_pipes.items()}
+            else:
+                res_models = {hp_name: HeatPipeResistance(pcfg) for hp_name, pcfg in active_pipes.items()}
+
             claimed_faces: dict[int, str] = {}
             pipe_faces: dict[str, dict[str, dict[int, float]]] = {}
             clean_ns_map: dict[str, dict[str, str | None]] = {}
@@ -1358,7 +1739,7 @@ def run(
                     ipk,
                     hp_name,
                     pcfg,
-                    res=res_models[hp_name],
+                    res=res_models.get(hp_name),
                     claimed_faces=claimed_faces,
                 )
                 pipe_faces[hp_name] = sec_areas
@@ -1368,23 +1749,38 @@ def run(
                 hp_name: float(pcfg["initial_temperature"])
                 for hp_name, pcfg in active_pipes.items()
             }
+            built_r: dict[str, float] = {}
 
-            _log(f"[build] configuring {len(active_pipes)} active network(s) with initial resistances")
+            _log(f"[build] configuring {len(active_pipes)} active network(s) ({mode} mode)")
             for hp_name in active_pipes:
-                t_init = built_temps[hp_name]
                 if _delete_boundary_by_name(ipk, hp_name):
                     _log(f"  [build] removed stale network '{hp_name}' before rebuilding")
-                net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_init)
-                net.create()
-                r = res_models[hp_name].summary(t_init)
-                r_wax_str = f"{r['R_wall_ax']:.2f} K/W" if r["R_wall_ax"] is not None else "off"
-                r_kax_str = f"{r['R_wick_ax']:.1f} K/W" if r["R_wick_ax"] is not None else "off"
-                _log(
-                    f"  {hp_name} ({r['shape']}, T0={t_init:.1f} K): "
-                    f"R_evap={r['R_evap']:.3e} K/W, R_cond={r['R_cond']:.3e} K/W, "
-                    f"R_wall_ax={r_wax_str}, R_wick_ax={r_kax_str}, "
-                    f"P_real={r['P_real'] * 1e3:.2f} mm (CAD={r['P_cad'] * 1e3:.2f} mm)"
-                )
+                if mode == "empirical":
+                    curve = emp_models[hp_name]
+                    q_init = curve.initial_power
+                    r_init = curve.r_total(q_init)
+                    built_r[hp_name] = r_init
+                    net = build_empirical_pipe_network(ipk, hp_name, pipe_faces[hp_name], r_init)
+                    net.create()
+                    er = compute_empirical_resistances(r_init, pipe_faces[hp_name])
+                    _log(
+                        f"  {hp_name} (empirical, {len(curve.points)} pts "
+                        f"[{curve.q_min:.1f}..{curve.q_max:.1f} W], Q0={q_init:.1f} W): "
+                        f"R_tot={er['R_tot']:.3e} K/W (R_evap={er['R_evap']:.3e}, R_cond={er['R_cond']:.3e})"
+                    )
+                else:
+                    t_init = built_temps[hp_name]
+                    net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_init)
+                    net.create()
+                    r = res_models[hp_name].summary(t_init)
+                    r_wax_str = f"{r['R_wall_ax']:.2f} K/W" if r["R_wall_ax"] is not None else "off"
+                    r_kax_str = f"{r['R_wick_ax']:.1f} K/W" if r["R_wick_ax"] is not None else "off"
+                    _log(
+                        f"  {hp_name} ({r['shape']}, T0={t_init:.1f} K): "
+                        f"R_evap={r['R_evap']:.3e} K/W, R_cond={r['R_cond']:.3e} K/W, "
+                        f"R_wall_ax={r_wax_str}, R_wick_ax={r_kax_str}, "
+                        f"P_real={r['P_real'] * 1e3:.2f} mm (CAD={r['P_cad'] * 1e3:.2f} mm)"
+                    )
 
             if build_only:
                 if save_project_on_finish:
@@ -1416,58 +1812,132 @@ def run(
                 measured_count = 0
                 all_measured_converged = True
                 next_eval_temps: dict[str, float] = {}
+                next_eval_r: dict[str, float] = {}
 
                 for hp_name in active_pipes:
                     sec_t = temps.get(hp_name, {})
                     t_e = sec_t.get("T_evap")
                     t_a = sec_t.get("T_adiab")
                     t_c = sec_t.get("T_cond")
-                    res = res_models[hp_name]
-                    t_ref = built_temps[hp_name]
-                    state = compute_pipe_state(sec_t, pipe_faces[hp_name], res, t_ref)
-
-                    t_vapor = state["T_vapor"]
-                    q_evap = state["Q_evap"]
-                    q_adiab = state["Q_adiab"]
-                    q_cond = state["Q_cond"]
-                    measured = state["measured"]
-
                     prev = prev_state.get(hp_name)
-                    if not measured:
-                        dT_val: float | None = None
-                        dQ_val: float | None = None
-                        pipe_converged = False
-                        t_next = t_ref
-                    else:
-                        measured_count += 1
-                        if prev is not None and prev.get("measured"):
-                            dT_val = abs(t_vapor - prev["T_vapor"])
-                            dQ_val = max(abs(q_evap - prev["Q_evap"]), abs(q_cond - prev["Q_cond"]))
-                            pipe_converged = (dT_val < dT_tol) and (dQ_val < dQ_tol)
-                            t_base = prev["T_eval_next"]
+
+                    if mode == "empirical":
+                        curve = emp_models[hp_name]
+                        r_cur = built_r[hp_name]
+                        state = compute_empirical_pipe_state(
+                            sec_t,
+                            pipe_faces[hp_name],
+                            r_cur,
+                            t_fallback=built_temps[hp_name],
+                        )
+                        t_vapor = state["T_vapor"]
+                        q_evap = state["Q_evap"]
+                        q_adiab = 0.0
+                        q_cond = state["Q_cond"]
+                        measured = state["measured"]
+
+                        curve_err_K = 0.0
+                        step_dR_K = 0.0
+                        r_next = r_cur
+                        if not measured:
+                            dT_val: float | None = None
+                            dQ_val: float | None = None
+                            pipe_converged = False
                         else:
-                            dT_val = abs(t_vapor - t_ref)
+                            measured_count += 1
+                            dt_cfd = abs(t_e - t_c)
+                            prev_q = prev["Q_evap"] if (prev is not None and prev.get("measured")) else None
+                            prev_dt = (
+                                abs(prev["T_evap"] - prev["T_cond"])
+                                if (prev is not None and prev.get("measured"))
+                                else None
+                            )
+                            r_raw = curve.r_target(q_evap, dt_cfd, prev_q=prev_q, prev_dt=prev_dt)
+                            r_next = (r_cur ** (1.0 - relaxation)) * (r_raw ** relaxation)
+                            q_scale = max(abs(q_evap), curve.q_min)
+                            curve_err_K = q_scale * abs(r_raw - r_cur)
+                            step_dR_K = q_scale * abs(r_next - r_cur)
+                            if prev is not None and prev.get("measured"):
+                                dT_val = abs(t_vapor - prev["T_vapor"])
+                                dQ_val = abs(q_evap - prev["Q_evap"])
+                                pipe_converged = (
+                                    (dT_val < dT_tol) and (dQ_val < dQ_tol) and (curve_err_K < dT_tol)
+                                )
+                            else:
+                                dT_val = curve_err_K
+                                dQ_val = None
+                                pipe_converged = False
+                            all_measured_converged = all_measured_converged and pipe_converged
+                            next_eval_r[hp_name] = r_next
+
+                        prev_state[hp_name] = {
+                            "T_evap": t_e,
+                            "T_adiab": None,
+                            "T_cond": t_c,
+                            "T_vapor": t_vapor,
+                            "Q_evap": q_evap,
+                            "Q_adiab": 0.0,
+                            "Q_cond": q_cond,
+                            "R_built": r_cur,
+                            "R_next": r_next,
+                            "curve_err_K": curve_err_K,
+                            "step_dR_K": step_dR_K,
+                            "measured": measured,
+                            "converged": pipe_converged,
+                        }
+                        er = compute_empirical_resistances(r_cur, pipe_faces[hp_name])
+                        r_evap_log = er["R_evap"]
+                        r_cond_log = er["R_cond"]
+                        k_eff_log = None
+                    else:
+                        res = res_models[hp_name]
+                        t_ref = built_temps[hp_name]
+                        state = compute_pipe_state(sec_t, pipe_faces[hp_name], res, t_ref)
+
+                        t_vapor = state["T_vapor"]
+                        q_evap = state["Q_evap"]
+                        q_adiab = state["Q_adiab"]
+                        q_cond = state["Q_cond"]
+                        measured = state["measured"]
+
+                        if not measured:
+                            dT_val = None
                             dQ_val = None
                             pipe_converged = False
-                            t_base = t_ref
-                        all_measured_converged = all_measured_converged and pipe_converged
-                        t_next = relaxation * t_vapor + (1.0 - relaxation) * t_base
-                        next_eval_temps[hp_name] = t_next
+                            t_next = t_ref
+                        else:
+                            measured_count += 1
+                            if prev is not None and prev.get("measured"):
+                                dT_val = abs(t_vapor - prev["T_vapor"])
+                                dQ_val = max(abs(q_evap - prev["Q_evap"]), abs(q_cond - prev["Q_cond"]))
+                                pipe_converged = (dT_val < dT_tol) and (dQ_val < dQ_tol)
+                                t_base = prev["T_eval_next"]
+                            else:
+                                dT_val = abs(t_vapor - t_ref)
+                                dQ_val = None
+                                pipe_converged = False
+                                t_base = t_ref
+                            all_measured_converged = all_measured_converged and pipe_converged
+                            t_next = relaxation * t_vapor + (1.0 - relaxation) * t_base
+                            next_eval_temps[hp_name] = t_next
 
-                    prev_state[hp_name] = {
-                        "T_evap": t_e,
-                        "T_adiab": t_a,
-                        "T_cond": t_c,
-                        "T_vapor": t_vapor,
-                        "Q_evap": q_evap,
-                        "Q_adiab": q_adiab,
-                        "Q_cond": q_cond,
-                        "T_eval_next": t_next,
-                        "measured": measured,
-                        "converged": pipe_converged,
-                    }
+                        prev_state[hp_name] = {
+                            "T_evap": t_e,
+                            "T_adiab": t_a,
+                            "T_cond": t_c,
+                            "T_vapor": t_vapor,
+                            "Q_evap": q_evap,
+                            "Q_adiab": q_adiab,
+                            "Q_cond": q_cond,
+                            "T_eval_next": t_next,
+                            "measured": measured,
+                            "converged": pipe_converged,
+                        }
+                        r = res.summary(t_vapor)
+                        r_evap_log = r["R_evap"]
+                        r_cond_log = r["R_cond"]
+                        k_eff_log = r["k_eff"]
 
-                    r = res.summary(t_vapor)
                     log_rows.append(
                         {
                             "iter": it,
@@ -1482,9 +1952,9 @@ def run(
                             "Q_evap_W": q_evap,
                             "Q_adiab_W": q_adiab,
                             "Q_cond_W": q_cond,
-                            "R_evap_KW": r["R_evap"],
-                            "R_cond_KW": r["R_cond"],
-                            "k_eff": r["k_eff"],
+                            "R_evap_KW": r_evap_log,
+                            "R_cond_KW": r_cond_log,
+                            "k_eff": k_eff_log,
                             "dT_K": dT_val,
                             "dQ_W": dQ_val,
                         }
@@ -1495,11 +1965,18 @@ def run(
                     t_c_str = f"{t_c:.2f} K" if t_c is not None else "N/A"
                     dt_str = f"{dT_val:.3f}" if dT_val is not None else "-"
                     dq_str = f"{dQ_val:.3f}" if dQ_val is not None else "-"
-                    _log(
-                        f"  {hp_name}: T_evap={t_e_str}, T_adiab={t_a_str}, T_cond={t_c_str}, "
-                        f"T_vapor={t_vapor:.2f} K, Q_evap={q_evap:.2f} W, Q_adiab={q_adiab:+.2f} W, "
-                        f"Q_cond={q_cond:.2f} W (dT={dt_str}, dQ={dq_str})"
-                    )
+                    if mode == "empirical":
+                        _log(
+                            f"  {hp_name}: T_evap={t_e_str}, T_cond={t_c_str}, T_core={t_vapor:.2f} K, "
+                            f"Q={q_evap:.2f} W, R_tot={built_r[hp_name]:.4e} K/W "
+                            f"(dT={dt_str}, dQ={dq_str})"
+                        )
+                    else:
+                        _log(
+                            f"  {hp_name}: T_evap={t_e_str}, T_adiab={t_a_str}, T_cond={t_c_str}, "
+                            f"T_vapor={t_vapor:.2f} K, Q_evap={q_evap:.2f} W, Q_adiab={q_adiab:+.2f} W, "
+                            f"Q_cond={q_cond:.2f} W (dT={dt_str}, dQ={dq_str})"
+                        )
 
                 if measured_count == 0:
                     _log("[warn] could not read face temperatures for any pipe; stopping without convergence.")
@@ -1519,44 +1996,78 @@ def run(
                     _log(f"[iter] reached max iterations ({n_iter}); keeping last solved networks.")
                     break
 
-                # Selective rebuild: update only pipes whose evaluation temperature moved >= rebuild_dT_min
-                to_rebuild = [
-                    (hp_name, t_next)
-                    for hp_name, t_next in next_eval_temps.items()
-                    if abs(t_next - built_temps[hp_name]) >= rebuild_dT_min
-                ]
-                unchanged = [
-                    hp_name
-                    for hp_name, t_next in next_eval_temps.items()
-                    if abs(t_next - built_temps[hp_name]) < rebuild_dT_min
-                ]
+                if mode == "empirical":
+                    to_rebuild_emp = [
+                        (hp_name, r_next)
+                        for hp_name, r_next in next_eval_r.items()
+                        if prev_state[hp_name]["step_dR_K"] >= rebuild_dT_min
+                    ]
+                    unchanged = [
+                        hp_name
+                        for hp_name in next_eval_r
+                        if prev_state[hp_name]["step_dR_K"] < rebuild_dT_min
+                    ]
+                    if not to_rebuild_emp:
+                        for hp_name in active_pipes:
+                            st = prev_state.get(hp_name)
+                            if st and st.get("measured") and st.get("curve_err_K", 1e9) < dT_tol:
+                                st["converged"] = True
+                                for row in reversed(log_rows):
+                                    if row["iter"] == it and row["pipe"] == hp_name:
+                                        row["converged"] = True
+                                        break
+                        _log("[iter] resistance updates below rebuild_dT_min for all pipes; keeping solved networks.")
+                        break
 
-                if not to_rebuild and it > 1:
-                    # The CFD solve just completed with resistances already at T_vapor within dT_tol;
-                    # mark stationary measured pipes as converged so summary & GUI reflect reality.
-                    for hp_name in active_pipes:
-                        st = prev_state.get(hp_name)
-                        if st and st.get("measured") and abs(float(st["T_vapor"]) - built_temps[hp_name]) < dT_tol:
-                            st["converged"] = True
-                            for row in reversed(log_rows):
-                                if row["iter"] == it and row["pipe"] == hp_name:
-                                    row["converged"] = True
-                                    break
-                    _log("[iter] resistance updates below rebuild_dT_min for all pipes; keeping solved networks.")
-                    break
-
-                if to_rebuild:
-                    # Brief settle pause so Windows post-processor/solver handles release .asol_priv
                     time.sleep(0.3)
-                    rebuilt: list[str] = []
-                    for hp_name, t_next in to_rebuild:
+                    rebuilt = []
+                    for hp_name, r_next in to_rebuild_emp:
                         _delete_boundary_by_name(ipk, hp_name)
-                        net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
+                        net = build_empirical_pipe_network(ipk, hp_name, pipe_faces[hp_name], r_next)
                         net.create()
-                        built_temps[hp_name] = t_next
+                        built_r[hp_name] = r_next
                         rebuilt.append(hp_name)
                     skip_note = f" (skipped unchanged: {unchanged})" if unchanged else ""
                     _log(f"  [rebuild] updated networks: {rebuilt}{skip_note}")
+                else:
+                    # Selective rebuild: update only pipes whose evaluation temperature moved >= rebuild_dT_min
+                    to_rebuild = [
+                        (hp_name, t_next)
+                        for hp_name, t_next in next_eval_temps.items()
+                        if abs(t_next - built_temps[hp_name]) >= rebuild_dT_min
+                    ]
+                    unchanged = [
+                        hp_name
+                        for hp_name, t_next in next_eval_temps.items()
+                        if abs(t_next - built_temps[hp_name]) < rebuild_dT_min
+                    ]
+
+                    if not to_rebuild and it > 1:
+                        # The CFD solve just completed with resistances already at T_vapor within dT_tol;
+                        # mark stationary measured pipes as converged so summary & GUI reflect reality.
+                        for hp_name in active_pipes:
+                            st = prev_state.get(hp_name)
+                            if st and st.get("measured") and abs(float(st["T_vapor"]) - built_temps[hp_name]) < dT_tol:
+                                st["converged"] = True
+                                for row in reversed(log_rows):
+                                    if row["iter"] == it and row["pipe"] == hp_name:
+                                        row["converged"] = True
+                                        break
+                        _log("[iter] resistance updates below rebuild_dT_min for all pipes; keeping solved networks.")
+                        break
+
+                    if to_rebuild:
+                        # Brief settle pause so Windows post-processor/solver handles release .asol_priv
+                        time.sleep(0.3)
+                        rebuilt = []
+                        for hp_name, t_next in to_rebuild:
+                            _delete_boundary_by_name(ipk, hp_name)
+                            net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
+                            net.create()
+                            built_temps[hp_name] = t_next
+                            rebuilt.append(hp_name)
+                        skip_note = f" (skipped unchanged: {unchanged})" if unchanged else ""
+                        _log(f"  [rebuild] updated networks: {rebuilt}{skip_note}")
 
             # --- Final ensemble summary --------------------------------------
             summary_rows: list[dict] = []
@@ -1587,14 +2098,41 @@ def run(
                     if (measured and t_e is not None and t_c is not None and abs(qe) > 1e-9)
                     else None
                 )
-                r = res_models[hp_name].summary(t_v)
+                if mode == "empirical":
+                    curve = emp_models[hp_name]
+                    over_qmax = bool(measured and abs(qe) > curve.q_max * 1.001)
+                    if over_qmax:
+                        _log(
+                            f"[warn] {hp_name}: |Q_evap|={abs(qe):.2f} W exceeds max experimental "
+                            f"curve power Q_max={curve.q_max:.2f} W (possible dryout)!"
+                        )
+                    er = compute_empirical_resistances(built_r[hp_name], pipe_faces[hp_name])
+                    shape_val = "empirical"
+                    r_evap_val = er["R_evap"]
+                    r_cond_val = er["R_cond"]
+                    r_wax_val = None
+                    r_kax_val = None
+                    k_eff_val = None
+                    q_max_val: float | None = curve.q_max
+                else:
+                    over_qmax = False
+                    q_max_val = None
+                    r = res_models[hp_name].summary(t_v)
+                    shape_val = r["shape"]
+                    r_evap_val = r["R_evap"]
+                    r_cond_val = r["R_cond"]
+                    r_wax_val = r["R_wall_ax"]
+                    r_kax_val = r["R_wick_ax"]
+                    k_eff_val = r["k_eff"]
+
                 summary_rows.append(
                     {
                         "pipe": hp_name,
-                        "shape": r["shape"],
+                        "shape": shape_val,
                         "measured": measured,
                         "converged": converged,
                         "reverse_flow": reverse_flow,
+                        "over_qmax": over_qmax,
                         "T_evap_C": (t_e - 273.15) if t_e is not None else None,
                         "T_adiab_C": (t_a - 273.15) if t_a is not None else None,
                         "T_cond_C": (t_c - 273.15) if t_c is not None else None,
@@ -1604,11 +2142,12 @@ def run(
                         "Q_adiab_W": qa,
                         "Q_cond_W": qc,
                         "R_eff_KW": r_eff,
-                        "R_evap_KW": r["R_evap"],
-                        "R_cond_KW": r["R_cond"],
-                        "R_wall_ax_KW": r["R_wall_ax"],
-                        "R_wick_ax_KW": r["R_wick_ax"],
-                        "k_eff": r["k_eff"],
+                        "R_evap_KW": r_evap_val,
+                        "R_cond_KW": r_cond_val,
+                        "R_wall_ax_KW": r_wax_val,
+                        "R_wick_ax_KW": r_kax_val,
+                        "k_eff": k_eff_val,
+                        "Q_max_W": q_max_val,
                     }
                 )
 
