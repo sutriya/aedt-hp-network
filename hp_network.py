@@ -951,28 +951,58 @@ def compute_network_resistances(
 
 
 def _delete_boundary_by_name(ipk, name: str) -> bool:
-    """Delete any boundary object with the given name and purge stale PyAEDT caches."""
+    """Delete any boundary with the given name via native AEDT API without touching ``ipk.boundaries``.
+
+    Accessing ``ipk.boundaries`` forces PyAEDT to instantiate ``NetworkObject`` for every
+    existing Network BC in the project and parse ``.aedt`` disk props via ``_update_from_props()``,
+    which crashes with ``KeyError: ''`` on AEDT 2026.1 saved Network link arrays.
+    """
     if not name:
         return False
+
     removed = False
-    for b in list(ipk.boundaries):
-        if getattr(b, "name", None) == name:
+    exists = False
+    odesign = getattr(ipk, "odesign", None)
+    oboundary = getattr(ipk, "oboundary", None)
+    get_oo_obj = getattr(ipk, "get_oo_object", None)
+    get_oo_nm = getattr(ipk, "get_oo_name", None)
+
+    if callable(get_oo_obj) and callable(get_oo_nm) and odesign is not None:
+        for folder in ("Thermal", "Boundaries"):
             try:
-                b.delete()
-                removed = True
-            except Exception as exc:
-                _log(f"[warn] could not delete old network '{name}': {exc}")
+                folder_obj = get_oo_obj(odesign, folder)
+                if folder_obj is not None and name in (get_oo_nm(folder_obj) or []):
+                    exists = True
+                    break
+            except Exception:
+                pass
+
+    if not exists and oboundary is not None:
+        get_b = getattr(oboundary, "GetBoundaries", None)
+        if callable(get_b):
+            try:
+                raw_b = list(get_b() or [])
+                if name in raw_b[::2] or name in raw_b:
+                    exists = True
+            except Exception:
+                pass
+
+    if exists and oboundary is not None:
+        try:
+            oboundary.DeleteBoundaries([name])
+            removed = True
+        except Exception as exc:
+            _log(f"[warn] could not delete old network '{name}': {exc}")
+
+    # Purge in-memory PyAEDT caches without triggering lazy property evaluation
     cached_bounds = getattr(ipk, "_boundaries", None)
     if isinstance(cached_bounds, dict):
         cached_bounds.pop(name, None)
-    try:
-        dprops = getattr(ipk, "design_properties", None)
-        if isinstance(dprops, dict):
-            bdict = dprops.get("BoundarySetup", {}).get("Boundaries")
-            if isinstance(bdict, dict):
-                bdict.pop(name, None)
-    except Exception:
-        pass
+    raw_ddict = getattr(ipk, "_design_dictionary", None)
+    if isinstance(raw_ddict, dict):
+        bdict = raw_ddict.get("BoundarySetup", {}).get("Boundaries")
+        if isinstance(bdict, dict):
+            bdict.pop(name, None)
     return removed
 
 
