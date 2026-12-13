@@ -950,18 +950,17 @@ def compute_network_resistances(
     }
 
 
-def _delete_boundary_by_name(ipk, name: str) -> bool:
-    """Delete any boundary with the given name via native AEDT API without touching ``ipk.boundaries``.
+_ITER_SETUP_SUFFIX = "_HP_Iter"
 
-    Accessing ``ipk.boundaries`` forces PyAEDT to instantiate ``NetworkObject`` for every
-    existing Network BC in the project and parse ``.aedt`` disk props via ``_update_from_props()``,
-    which crashes with ``KeyError: ''`` on AEDT 2026.1 saved Network link arrays.
+
+def _boundary_exists(ipk, name: str) -> bool:
+    """Return True if a boundary named ``name`` exists in the active design.
+
+    Never accesses ``ipk.boundaries`` (which crashes with ``KeyError: ''`` on
+    AEDT 2026.1 saved Network link arrays via ``NetworkObject._update_from_props``).
     """
     if not name:
         return False
-
-    removed = False
-    exists = False
     odesign = getattr(ipk, "odesign", None)
     oboundary = getattr(ipk, "oboundary", None)
     get_oo_obj = getattr(ipk, "get_oo_object", None)
@@ -972,22 +971,30 @@ def _delete_boundary_by_name(ipk, name: str) -> bool:
             try:
                 folder_obj = get_oo_obj(odesign, folder)
                 if folder_obj is not None and name in (get_oo_nm(folder_obj) or []):
-                    exists = True
-                    break
+                    return True
             except Exception:
                 pass
 
-    if not exists and oboundary is not None:
+    if oboundary is not None:
         get_b = getattr(oboundary, "GetBoundaries", None)
         if callable(get_b):
             try:
                 raw_b = list(get_b() or [])
                 if name in raw_b[::2] or name in raw_b:
-                    exists = True
+                    return True
             except Exception:
                 pass
+    return False
 
-    if exists and oboundary is not None:
+
+def _delete_boundary_by_name(ipk, name: str) -> bool:
+    """Delete any boundary with the given name via native AEDT API without touching ``ipk.boundaries``."""
+    if not name:
+        return False
+
+    removed = False
+    oboundary = getattr(ipk, "oboundary", None)
+    if _boundary_exists(ipk, name) and oboundary is not None:
         try:
             oboundary.DeleteBoundaries([name])
             removed = True
@@ -1004,6 +1011,388 @@ def _delete_boundary_by_name(ipk, name: str) -> bool:
         if isinstance(bdict, dict):
             bdict.pop(name, None)
     return removed
+
+
+def _sanitize_var_token(text: str) -> str:
+    """Convert an arbitrary identifier into an AEDT-safe variable token."""
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", str(text or ""))
+    return cleaned or "x"
+
+
+def _make_link_var_name(link_name: str) -> str:
+    return f"_hp_{_sanitize_var_token(link_name)}"
+
+
+def _meta_temp_var_name(hp_name: str) -> str:
+    return f"_hp_meta_T_{_sanitize_var_token(hp_name)}"
+
+
+def _meta_r_var_name(hp_name: str) -> str:
+    return f"_hp_meta_R_{_sanitize_var_token(hp_name)}"
+
+
+def _get_design_variables(ipk) -> dict[str, str]:
+    """Return local design variables ``{name: value_str}`` via native AEDT API."""
+    odesign = getattr(ipk, "odesign", None)
+    get_vars = getattr(odesign, "GetVariables", None)
+    get_val = getattr(odesign, "GetVariableValue", None)
+    if callable(get_vars) and callable(get_val):
+        try:
+            names = list(get_vars() or [])
+            return {str(n): str(get_val(n)) for n in names if n}
+        except Exception:
+            pass
+    mock_vars = getattr(ipk, "_design_vars", None)
+    if isinstance(mock_vars, dict):
+        return {str(k): str(v) for k, v in mock_vars.items()}
+    return {}
+
+
+def _set_design_variable(
+    ipk,
+    name: str,
+    value: str,
+    existing_vars: dict[str, str] | None = None,
+) -> bool:
+    """Create or update a local design variable on ``ipk`` without touching ``.aedt`` on disk."""
+    odesign = getattr(ipk, "odesign", None)
+    known = existing_vars if existing_vars is not None else _get_design_variables(ipk)
+
+    if name in known:
+        set_val = getattr(odesign, "SetVariableValue", None)
+        if callable(set_val):
+            try:
+                set_val(name, str(value))
+                known[name] = str(value)
+                return True
+            except Exception:
+                pass
+
+    if hasattr(ipk, "__setitem__"):
+        try:
+            ipk[name] = str(value)
+            known[name] = str(value)
+            return True
+        except Exception:
+            pass
+
+    set_val = getattr(odesign, "SetVariableValue", None)
+    if callable(set_val):
+        try:
+            set_val(name, str(value))
+            known[name] = str(value)
+            return True
+        except Exception:
+            pass
+
+    mock_vars = getattr(ipk, "_design_vars", None)
+    if isinstance(mock_vars, dict):
+        mock_vars[name] = str(value)
+        known[name] = str(value)
+        return True
+    return False
+
+
+def _snapshot_nominal_variation(ipk) -> dict[str, str]:
+    """Capture the exact nominal design-variable dict used by AEDT SolutionManager."""
+    odesign = getattr(ipk, "odesign", None)
+    get_nom = getattr(odesign, "GetNominalVariation", None)
+    if callable(get_nom):
+        try:
+            nom_str = str(get_nom() or "")
+            parsed = dict(re.findall(r"(\S+?)='([^']*)'", nom_str))
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+    return _get_design_variables(ipk)
+
+
+def _dict_to_aedt_arg(d: dict, arg_out: list) -> None:
+    """Convert a nested Python dict into an AEDT native structured argument list."""
+    for k, v in d.items():
+        if "_pyaedt" in str(k):
+            continue
+        if isinstance(v, dict):
+            sub = ["NAME:" + str(k)]
+            _dict_to_aedt_arg(v, sub)
+            arg_out.append(sub)
+        elif v is None:
+            arg_out.append(["NAME:" + str(k)])
+        elif isinstance(v, list) and len(v) > 0 and isinstance(v[0], dict):
+            for el in v:
+                sub = ["NAME:" + str(k)]
+                _dict_to_aedt_arg(el, sub)
+                arg_out.append(sub)
+        else:
+            arg_out.append(str(k) + ":=")
+            arg_out.append(v)
+
+
+def _substitute_link_vars_in_args(args: list, link_var_map: dict[str, str]) -> list:
+    """Replace numeric R-link values inside ``NAME:Links`` with design variable names."""
+    out = []
+    for item in args:
+        if isinstance(item, list) and len(item) >= 1 and item[0] == "NAME:Links":
+            new_links = ["NAME:Links"]
+            idx = 1
+            while idx < len(item):
+                key = item[idx]
+                if isinstance(key, str) and key.endswith(":=") and (idx + 1) < len(item):
+                    lname = key[:-2]
+                    val = item[idx + 1]
+                    if lname in link_var_map and isinstance(val, list) and len(val) >= 5:
+                        val_copy = list(val)
+                        val_copy[4] = link_var_map[lname]
+                        new_links.append(key)
+                        new_links.append(val_copy)
+                    else:
+                        new_links.append(key)
+                        new_links.append(val)
+                    idx += 2
+                else:
+                    new_links.append(key)
+                    idx += 1
+            out.append(new_links)
+        elif isinstance(item, list):
+            out.append(_substitute_link_vars_in_args(item, link_var_map))
+        else:
+            out.append(item)
+    return out
+
+
+def _push_pipe_network(
+    ipk,
+    net,
+    meta_var: tuple[str, str] | None = None,
+    edit_existing: bool = False,
+) -> bool:
+    """Push ``net`` to AEDT using local ``_hp_*`` design variables for every R-link.
+
+    Returns ``True`` when the network in Icepak is parameterized by design variables
+    (so future iterations only need ``SetVariableValue`` with zero boundary edits),
+    or ``False`` if it fell back to literal numeric link values.
+    """
+    link_values: dict[str, float] = dict(getattr(net, "_hp_link_values", None) or {})
+    existing_vars = _get_design_variables(ipk)
+
+    link_var_map: dict[str, str] = {}
+    vars_ok = bool(link_values)
+    for lname, r_val in link_values.items():
+        vname = _make_link_var_name(lname)
+        if _set_design_variable(ipk, vname, f"{r_val:.6e}cel_per_w", existing_vars=existing_vars):
+            link_var_map[lname] = vname
+        else:
+            vars_ok = False
+            break
+    if vars_ok and meta_var is not None:
+        _set_design_variable(ipk, meta_var[0], meta_var[1], existing_vars=existing_vars)
+
+    oboundary = getattr(ipk, "oboundary", None)
+    assign_fn = getattr(oboundary, "AssignNetworkBoundary", None)
+    edit_fn = getattr(oboundary, "EditNetworkBoundary", None)
+
+    if vars_ok and callable(assign_fn) and hasattr(net, "_get_args") and hasattr(net, "_clean_list"):
+        try:
+            if not net.props.get("Faces", None):
+                net.props["Faces"] = [node.props["FaceID"] for _, node in net.face_nodes.items()]
+            if not net.props.get("SchematicData", None):
+                net.props["SchematicData"] = {}
+            if net.props.get("Links", None):
+                net.props["Links"] = {
+                    ln: lv.props for ln, lv in net.links.items()
+                }
+            if net.props.get("Nodes", None):
+                net.props["Nodes"] = {
+                    nn: nv.props for nn, nv in net.nodes.items()
+                }
+            clean_args = net._clean_list(net._get_args())
+            param_args = _substitute_link_vars_in_args(clean_args, link_var_map)
+
+            if edit_existing and callable(edit_fn):
+                try:
+                    edit_fn(net.name, param_args)
+                    return True
+                except Exception as exc:
+                    _log(f"  [info] EditNetworkBoundary('{net.name}') failed ({exc}); reassigning network.")
+                    _delete_boundary_by_name(ipk, net.name)
+            assign_fn(param_args)
+            return True
+        except Exception as exc:
+            _log(f"  [info] parameterized AssignNetworkBoundary failed for '{net.name}' ({exc}); using standard create().")
+
+    # Fallback path (including simple mock objects without _get_args/_clean_list)
+    if edit_existing:
+        _delete_boundary_by_name(ipk, net.name)
+    if vars_ok and hasattr(net, "links") and isinstance(net.links, dict):
+        # For lightweight test mocks that inspect net.links + _design_vars
+        net._hp_var_map = dict(link_var_map)
+    net.create()
+    return bool(vars_ok and isinstance(getattr(ipk, "_design_vars", None), dict))
+
+
+def _update_pipe_network(
+    ipk,
+    hp_name: str,
+    net,
+    meta_var: tuple[str, str] | None,
+    is_parameterized: bool,
+) -> tuple[bool, bool]:
+    """Update a pipe's resistances. Returns ``(now_parameterized, boundary_edited)``."""
+    link_values: dict[str, float] = dict(getattr(net, "_hp_link_values", None) or {})
+    if is_parameterized and link_values:
+        existing_vars = _get_design_variables(ipk)
+        ok = True
+        for lname, r_val in link_values.items():
+            vname = _make_link_var_name(lname)
+            if not _set_design_variable(ipk, vname, f"{r_val:.6e}cel_per_w", existing_vars=existing_vars):
+                ok = False
+                break
+        if ok:
+            if meta_var is not None:
+                _set_design_variable(ipk, meta_var[0], meta_var[1], existing_vars=existing_vars)
+            return True, False
+
+    now_param = _push_pipe_network(ipk, net, meta_var=meta_var, edit_existing=True)
+    return now_param, True
+
+
+def _delete_setup_if_exists(ipk, setup_name: str) -> bool:
+    """Delete an analysis setup by name via native ``oanalysis.DeleteSetups``."""
+    if not setup_name:
+        return False
+    oanalysis = getattr(ipk, "oanalysis", None)
+    existing = list(getattr(ipk, "setup_names", None) or [])
+    if setup_name not in existing:
+        return False
+    del_fn = getattr(oanalysis, "DeleteSetups", None)
+    if callable(del_fn):
+        try:
+            del_fn([setup_name])
+            cached = getattr(ipk, "_setups", None)
+            if isinstance(cached, list):
+                ipk._setups = [s for s in cached if getattr(s, "name", None) != setup_name]
+            return True
+        except Exception as exc:
+            _log(f"[warn] could not delete helper setup '{setup_name}': {exc}")
+            return False
+    return False
+
+
+def _prepare_continuation_setup(
+    ipk,
+    base_setup_name: str,
+    iter_setup_name: str,
+    baseline_params: dict[str, str],
+    frozen_flow: bool,
+) -> tuple[bool, bool]:
+    """Create and configure ``iter_setup_name`` cloned from ``base_setup_name``.
+
+    Configures ``RestartSoln`` pointing to ``base_setup_name`` at ``baseline_params``
+    (preserving mesh and baseline flow/temperature fields without touching
+    ``base_setup_name``) and optionally enables ``Frozen Flow Simulation``.
+    Returns ``(ok, effective_frozen_flow)``.
+    """
+    oanalysis = getattr(ipk, "oanalysis", None)
+    if oanalysis is None:
+        return False, False
+
+    copy_fn = getattr(oanalysis, "CopySetup", None)
+    paste_fn = getattr(oanalysis, "PasteSetup", None)
+    rename_fn = getattr(oanalysis, "RenameSetup", None)
+    edit_fn = getattr(oanalysis, "EditSetup", None)
+    if not callable(edit_fn):
+        return False, False
+
+    try:
+        _delete_setup_if_exists(ipk, iter_setup_name)
+
+        if callable(copy_fn) and callable(paste_fn):
+            copy_fn(base_setup_name)
+            pasted_name = paste_fn()
+            if pasted_name and pasted_name != iter_setup_name and callable(rename_fn):
+                rename_fn(pasted_name, iter_setup_name)
+        else:
+            create_fn = getattr(ipk, "create_setup", None)
+            if callable(create_fn):
+                create_fn(name=iter_setup_name)
+            else:
+                return False, False
+
+        # Assemble full setup property dict preserving user's base_setup_name settings
+        props_dict: dict = {}
+        try:
+            from ansys.aedt.core.modules.setup_templates import SteadyTemperatureAndFlow
+
+            props_dict = copy.deepcopy(SteadyTemperatureAndFlow)
+        except Exception:
+            props_dict = {
+                "Enabled": True,
+                "Include Temperature": True,
+                "Include Flow": True,
+                "Frozen Flow Simulation": False,
+            }
+
+        get_setup_fn = getattr(ipk, "get_setup", None)
+        if callable(get_setup_fn):
+            try:
+                base_obj = get_setup_fn(base_setup_name)
+                raw_props = getattr(base_obj, "props", None)
+                if raw_props:
+                    props_dict.update(copy.deepcopy(dict(raw_props)))
+            except Exception:
+                pass
+
+        # Overlay live OO properties from Analysis/<base_setup_name> in case user edited Setup1 without saving
+        odesign = getattr(ipk, "odesign", None)
+        get_oo_obj = getattr(ipk, "get_oo_object", None)
+        get_oo_props = getattr(ipk, "get_oo_properties", None)
+        get_oo_val = getattr(ipk, "get_oo_property_value", None)
+        if callable(get_oo_obj) and callable(get_oo_props) and callable(get_oo_val) and odesign is not None:
+            try:
+                an_oo = get_oo_obj(odesign, "Analysis")
+                if an_oo is not None:
+                    oo_prop_names = list(get_oo_props(an_oo, base_setup_name) or [])
+                    for pname in oo_prop_names:
+                        if pname in props_dict:
+                            props_dict[pname] = get_oo_val(an_oo, base_setup_name, pname)
+            except Exception:
+                pass
+
+        for strip_key in ("ID", "SetupType", "Name", "NextUniqueID", "MoveBackwards"):
+            props_dict.pop(strip_key, None)
+
+        has_flow = bool(props_dict.get("Include Flow", True))
+        effective_frozen = bool(frozen_flow and has_flow)
+        if frozen_flow and not has_flow:
+            _log(
+                f"  [info] '{base_setup_name}' has 'Include Flow' disabled (conduction-only); "
+                f"skipping Frozen Flow flag and using thermal warm-start only."
+            )
+
+        base_sweep = _resolve_setup_sweep(ipk, base_setup_name)
+        props_dict["PathRelativeTo"] = "TargetProject"
+        props_dict["RestartSoln"] = {
+            "Project": "This Project*",
+            "Design": str(getattr(ipk, "design_name", "") or ""),
+            "Soln": base_sweep,
+            "Params": {str(k): str(v) for k, v in (baseline_params or {}).items()},
+            "ForceSourceToSolve": False,
+            "PreservePartnerSoln": True,
+        }
+        if has_flow:
+            props_dict["Frozen Flow Simulation"] = effective_frozen
+        else:
+            props_dict.pop("Frozen Flow Simulation", None)
+
+        arg: list = ["NAME:" + iter_setup_name]
+        _dict_to_aedt_arg(props_dict, arg)
+        edit_fn(iter_setup_name, arg)
+        return True, effective_frozen
+    except Exception as exc:
+        _log(f"  [warn] could not configure continuation setup '{iter_setup_name}': {exc}")
+        _delete_setup_if_exists(ipk, iter_setup_name)
+        return False, False
 
 
 def build_pipe_network(
@@ -1044,49 +1433,63 @@ def build_pipe_network(
         net.add_internal_node(f"{hp_name}_Vapor{sec}", power="0W")
 
     # ---- radial links: faces -> wall -> wick -> vapor -----------------------
+    link_values: dict[str, float] = {}
     for sec in sections:
         rad = nr["radial"][sec]
         for fid, r_link in rad["face_links"].items():
+            lname = f"{hp_name}_R_Face{fid}_Wall{sec}"
             net.add_link(
                 f"{hp_name}_{sec}Face_f{fid}",
                 f"{hp_name}_Wall{sec}",
                 f"{r_link:.6e}cel_per_w",
-                name=f"{hp_name}_R_Face{fid}_Wall{sec}",
+                name=lname,
             )
+            link_values[lname] = float(r_link)
+        lname_wk = f"{hp_name}_R_Wall_Wick_{sec}"
         net.add_link(
             f"{hp_name}_Wall{sec}",
             f"{hp_name}_Wick{sec}",
             f"{rad['r_wall_to_wick']:.6e}cel_per_w",
-            name=f"{hp_name}_R_Wall_Wick_{sec}",
+            name=lname_wk,
         )
+        link_values[lname_wk] = float(rad["r_wall_to_wick"])
+        lname_kv = f"{hp_name}_R_Wick_Vapor_{sec}"
         net.add_link(
             f"{hp_name}_Wick{sec}",
             f"{hp_name}_Vapor{sec}",
             f"{rad['r_wick_to_vapor']:.6e}cel_per_w",
-            name=f"{hp_name}_R_Wick_Vapor_{sec}",
+            name=lname_kv,
         )
+        link_values[lname_kv] = float(rad["r_wick_to_vapor"])
 
     # ---- axial links: wall, wick, vapor -------------------------------------
     for idx, (s1, s2) in enumerate(zip(sections, sections[1:])):
+        lname_wa = f"{hp_name}_R_Wall_{s1}_{s2}"
         net.add_link(
             f"{hp_name}_Wall{s1}",
             f"{hp_name}_Wall{s2}",
             f"{nr['axial']['wall'][idx]:.6e}cel_per_w",
-            name=f"{hp_name}_R_Wall_{s1}_{s2}",
+            name=lname_wa,
         )
+        link_values[lname_wa] = float(nr["axial"]["wall"][idx])
+        lname_ka = f"{hp_name}_R_Wick_{s1}_{s2}"
         net.add_link(
             f"{hp_name}_Wick{s1}",
             f"{hp_name}_Wick{s2}",
             f"{nr['axial']['wick'][idx]:.6e}cel_per_w",
-            name=f"{hp_name}_R_Wick_{s1}_{s2}",
+            name=lname_ka,
         )
+        link_values[lname_ka] = float(nr["axial"]["wick"][idx])
+        lname_va = f"{hp_name}_R_Vapor_{s1}_{s2}"
         net.add_link(
             f"{hp_name}_Vapor{s1}",
             f"{hp_name}_Vapor{s2}",
             f"{nr['axial']['vapor'][idx]:.6e}cel_per_w",
-            name=f"{hp_name}_R_Vapor_{s1}_{s2}",
+            name=lname_va,
         )
+        link_values[lname_va] = float(nr["axial"]["vapor"][idx])
 
+    net._hp_link_values = link_values
     return net
 
 
@@ -1141,20 +1544,26 @@ def build_empirical_pipe_network(
     core_node = f"{hp_name}_Core"
     net.add_internal_node(core_node, power="0W")
 
+    link_values: dict[str, float] = {}
     for fid, r_link in er["evap_links"].items():
+        lname = f"{hp_name}_R_Face{fid}_CoreEvap"
         net.add_link(
             f"{hp_name}_EvapFace_f{fid}",
             core_node,
             f"{r_link:.6e}cel_per_w",
-            name=f"{hp_name}_R_Face{fid}_CoreEvap",
+            name=lname,
         )
+        link_values[lname] = float(r_link)
     for fid, r_link in er["cond_links"].items():
+        lname = f"{hp_name}_R_Face{fid}_CoreCond"
         net.add_link(
             f"{hp_name}_CondFace_f{fid}",
             core_node,
             f"{r_link:.6e}cel_per_w",
-            name=f"{hp_name}_R_Face{fid}_CoreCond",
+            name=lname,
         )
+        link_values[lname] = float(r_link)
+    net._hp_link_values = link_values
     return net
 
 
@@ -1593,7 +2002,9 @@ def inspect_active_design(project: str | None = None, design: str | None = None)
     try:
         proj_name = getattr(ipk, "project_name", None) or ""
         des_name = getattr(ipk, "design_name", None) or ""
-        setups = [str(s) for s in (getattr(ipk, "setup_names", None) or []) if s]
+        all_setups = [str(s) for s in (getattr(ipk, "setup_names", None) or []) if s]
+        base_setups = [s for s in all_setups if not s.endswith(_ITER_SETUP_SUFFIX)]
+        setups = base_setups if base_setups else all_setups
 
         ns_names: set[str] = set()
         get_ns = getattr(ipk.modeler, "get_named_selections", None)
@@ -1703,10 +2114,22 @@ def _warn_if_stale_asol_semaphore(ipk) -> None:
         pass
 
 
+def _parse_resistance_var_value(raw: str | None) -> float | None:
+    """Parse a resistance design-variable value string like ``'1.92e-1cel_per_w'`` into float K/W."""
+    if not raw:
+        return None
+    try:
+        mag, _ = _parse_str_unit(str(raw))
+        return float(mag) if mag > 0.0 else None
+    except Exception:
+        return None
+
+
 def run(
     cfg: dict,
     iterations: int | None = None,
     build_only: bool | None = None,
+    solve_only: bool | None = None,
     log_callback: Callable[[str], None] | None = None,
 ) -> list[dict]:
     from ansys.aedt.core import Icepak  # lazy: fail visibly inside run(), not at import
@@ -1725,6 +2148,10 @@ def run(
         setup_name = setup.split(":")[0].strip()
         if build_only is None:
             build_only = bool(cfg.get("build_only", False))
+        if solve_only is None:
+            solve_only = bool(cfg.get("solve_only", False))
+        if build_only and solve_only:
+            raise ValueError("Cannot enable both build_only and solve_only.")
         save_project_on_finish = bool(cfg.get("save_project", False))
 
         mode = get_calc_mode(cfg)
@@ -1741,8 +2168,20 @@ def run(
             _log(f"[attach] connected to project={ipk.project_name!r} design={ipk.design_name!r} mode={mode!r}")
             _warn_if_stale_asol_semaphore(ipk)
 
+            # Normalize base setup name if user accidentally pointed at helper setup
+            existing_setups = list(getattr(ipk, "setup_names", None) or [])
+            if setup_name.endswith(_ITER_SETUP_SUFFIX):
+                cand_base = setup_name[: -len(_ITER_SETUP_SUFFIX)]
+                if cand_base in existing_setups:
+                    setup_name = cand_base
+            iter_setup_name = f"{setup_name}{_ITER_SETUP_SUFFIX}"
+            if _delete_setup_if_exists(ipk, iter_setup_name):
+                _log(f"  [setup] removed stale helper setup '{iter_setup_name}'")
+
             for hp_name in disabled_pipes:
-                if _delete_boundary_by_name(ipk, hp_name):
+                if solve_only:
+                    _log(f"  [skip] {hp_name}: disabled in config (left untouched in Solve Only mode)")
+                elif _delete_boundary_by_name(ipk, hp_name):
                     _log(f"  [skip] {hp_name}: disabled in config; removed existing network")
                 else:
                     _log(f"  [skip] {hp_name}: disabled in config")
@@ -1780,37 +2219,108 @@ def run(
                 for hp_name, pcfg in active_pipes.items()
             }
             built_r: dict[str, float] = {}
+            is_parameterized: dict[str, bool] = {}
 
-            _log(f"[build] configuring {len(active_pipes)} active network(s) ({mode} mode)")
-            for hp_name in active_pipes:
-                if _delete_boundary_by_name(ipk, hp_name):
-                    _log(f"  [build] removed stale network '{hp_name}' before rebuilding")
-                if mode == "empirical":
-                    curve = emp_models[hp_name]
-                    q_init = curve.initial_power
-                    r_init = curve.r_total(q_init)
-                    built_r[hp_name] = r_init
-                    net = build_empirical_pipe_network(ipk, hp_name, pipe_faces[hp_name], r_init)
-                    net.create()
-                    er = compute_empirical_resistances(r_init, pipe_faces[hp_name])
-                    _log(
-                        f"  {hp_name} (empirical, {len(curve.points)} pts "
-                        f"[{curve.q_min:.1f}..{curve.q_max:.1f} W], Q0={q_init:.1f} W): "
-                        f"R_tot={er['R_tot']:.3e} K/W (R_evap={er['R_evap']:.3e}, R_cond={er['R_cond']:.3e})"
+            if solve_only:
+                missing_bnds = [hp_name for hp_name in active_pipes if not _boundary_exists(ipk, hp_name)]
+                if missing_bnds:
+                    raise RuntimeError(
+                        f"Solve Only requires existing Network boundaries in Icepak, but missing: "
+                        f"{missing_bnds}. Run 'Build Only' or 'Build & Solve' first."
                     )
-                else:
-                    t_init = built_temps[hp_name]
-                    net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_init)
-                    net.create()
-                    r = res_models[hp_name].summary(t_init)
-                    r_wax_str = f"{r['R_wall_ax']:.2f} K/W" if r["R_wall_ax"] is not None else "off"
-                    r_kax_str = f"{r['R_wick_ax']:.1f} K/W" if r["R_wick_ax"] is not None else "off"
-                    _log(
-                        f"  {hp_name} ({r['shape']}, T0={t_init:.1f} K): "
-                        f"R_evap={r['R_evap']:.3e} K/W, R_cond={r['R_cond']:.3e} K/W, "
-                        f"R_wall_ax={r_wax_str}, R_wick_ax={r_kax_str}, "
-                        f"P_real={r['P_real'] * 1e3:.2f} mm (CAD={r['P_cad'] * 1e3:.2f} mm)"
-                    )
+
+                existing_vars = _get_design_variables(ipk)
+                param_pipes: list[str] = []
+                legacy_pipes: list[str] = []
+                for hp_name in active_pipes:
+                    if mode == "empirical":
+                        curve = emp_models[hp_name]
+                        r_probe = curve.r_total(curve.initial_power)
+                        net_probe = build_empirical_pipe_network(ipk, hp_name, pipe_faces[hp_name], r_probe)
+                        expected_vars = [_make_link_var_name(ln) for ln in net_probe._hp_link_values]
+                        pipe_is_param = bool(existing_vars and expected_vars and all(v in existing_vars for v in expected_vars))
+                        is_parameterized[hp_name] = pipe_is_param
+
+                        meta_r = _parse_resistance_var_value(existing_vars.get(_meta_r_var_name(hp_name)))
+                        if meta_r is not None:
+                            built_r[hp_name] = meta_r
+                        elif pipe_is_param:
+                            g_e = 0.0
+                            g_c = 0.0
+                            for ln in net_probe._hp_link_values:
+                                rv = _parse_resistance_var_value(existing_vars.get(_make_link_var_name(ln)))
+                                if rv is not None and rv > 0.0:
+                                    if "CoreEvap" in ln:
+                                        g_e += 1.0 / rv
+                                    elif "CoreCond" in ln:
+                                        g_c += 1.0 / rv
+                            built_r[hp_name] = ((1.0 / g_e) + (1.0 / g_c)) if (g_e > 0.0 and g_c > 0.0) else r_probe
+                        else:
+                            built_r[hp_name] = r_probe
+                    else:
+                        t_probe = built_temps[hp_name]
+                        net_probe = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_probe)
+                        expected_vars = [_make_link_var_name(ln) for ln in net_probe._hp_link_values]
+                        pipe_is_param = bool(existing_vars and expected_vars and all(v in existing_vars for v in expected_vars))
+                        is_parameterized[hp_name] = pipe_is_param
+
+                        raw_meta_t = existing_vars.get(_meta_temp_var_name(hp_name))
+                        if raw_meta_t:
+                            try:
+                                built_temps[hp_name] = to_kelvin(raw_meta_t)
+                            except Exception:
+                                pass
+
+                    if is_parameterized[hp_name]:
+                        param_pipes.append(hp_name)
+                    else:
+                        legacy_pipes.append(hp_name)
+
+                _log(
+                    f"[solve-only] verified {len(active_pipes)} existing network(s) in Icepak "
+                    f"(parameterized: {param_pipes}, legacy: {legacy_pipes}); skipping initial build."
+                )
+            else:
+                _log(f"[build] configuring {len(active_pipes)} active network(s) ({mode} mode)")
+                for hp_name in active_pipes:
+                    if _delete_boundary_by_name(ipk, hp_name):
+                        _log(f"  [build] removed stale network '{hp_name}' before rebuilding")
+                    if mode == "empirical":
+                        curve = emp_models[hp_name]
+                        q_init = curve.initial_power
+                        r_init = curve.r_total(q_init)
+                        built_r[hp_name] = r_init
+                        net = build_empirical_pipe_network(ipk, hp_name, pipe_faces[hp_name], r_init)
+                        is_parameterized[hp_name] = _push_pipe_network(
+                            ipk,
+                            net,
+                            meta_var=(_meta_r_var_name(hp_name), f"{r_init:.6e}cel_per_w"),
+                            edit_existing=False,
+                        )
+                        er = compute_empirical_resistances(r_init, pipe_faces[hp_name])
+                        _log(
+                            f"  {hp_name} (empirical, {len(curve.points)} pts "
+                            f"[{curve.q_min:.1f}..{curve.q_max:.1f} W], Q0={q_init:.1f} W): "
+                            f"R_tot={er['R_tot']:.3e} K/W (R_evap={er['R_evap']:.3e}, R_cond={er['R_cond']:.3e})"
+                        )
+                    else:
+                        t_init = built_temps[hp_name]
+                        net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_init)
+                        is_parameterized[hp_name] = _push_pipe_network(
+                            ipk,
+                            net,
+                            meta_var=(_meta_temp_var_name(hp_name), f"{t_init:.6f}kel"),
+                            edit_existing=False,
+                        )
+                        r = res_models[hp_name].summary(t_init)
+                        r_wax_str = f"{r['R_wall_ax']:.2f} K/W" if r["R_wall_ax"] is not None else "off"
+                        r_kax_str = f"{r['R_wick_ax']:.1f} K/W" if r["R_wick_ax"] is not None else "off"
+                        _log(
+                            f"  {hp_name} ({r['shape']}, T0={t_init:.1f} K): "
+                            f"R_evap={r['R_evap']:.3e} K/W, R_cond={r['R_cond']:.3e} K/W, "
+                            f"R_wall_ax={r_wax_str}, R_wick_ax={r_kax_str}, "
+                            f"P_real={r['P_real'] * 1e3:.2f} mm (CAD={r['P_cad'] * 1e3:.2f} mm)"
+                        )
 
             if build_only:
                 if save_project_on_finish:
@@ -1831,13 +2341,69 @@ def run(
             if rebuild_dT_min < 0.0:
                 raise ValueError(f"convergence.rebuild_dT_min must be >= 0, got {rebuild_dT_min}")
 
+            frozen_flow = bool(conv.get("frozen_flow", cfg.get("frozen_flow", True)))
+            continue_from_previous = bool(
+                conv.get("continue_from_previous", cfg.get("continue_from_previous", True))
+            ) or frozen_flow
+
             log_rows: list[dict] = []
             prev_state: dict[str, dict] = {}
-            for it in range(1, n_iter + 1):
-                _log(f"[iter {it}/{n_iter}] solving {setup_name}")
-                ipk.analyze_setup(setup_name)
+            baseline_flow_valid = False
+            baseline_params: dict[str, str] = {}
+            iter_setup_ready = False
+            iter_setup_frozen = False
 
-                temps = read_section_temps(ipk, pipe_faces, setup, clean_ns_map=clean_ns_map)
+            for it in range(1, n_iter + 1):
+                active_solve_setup = setup_name
+                if it == 1 or not continue_from_previous or not baseline_flow_valid:
+                    baseline_params = _snapshot_nominal_variation(ipk)
+                    tag = "full Flow + Temperature baseline" if (it == 1 or not baseline_flow_valid) else "direct solve, mesh preserved"
+                    _log(f"[iter {it}/{n_iter}] solving {setup_name} ({tag})")
+                    ipk.analyze_setup(setup_name)
+                    baseline_flow_valid = True
+                    iter_setup_ready = False
+                else:
+                    if not iter_setup_ready:
+                        ok_prep, eff_frozen = _prepare_continuation_setup(
+                            ipk,
+                            setup_name,
+                            iter_setup_name,
+                            baseline_params,
+                            frozen_flow=frozen_flow,
+                        )
+                        if ok_prep:
+                            iter_setup_ready = True
+                            iter_setup_frozen = eff_frozen
+                        else:
+                            _log(
+                                f"  [warn] continuation setup unavailable; falling back to direct solve on '{setup_name}' "
+                                f"(mesh preserved via parameterized links)."
+                            )
+                            continue_from_previous = False
+
+                    if iter_setup_ready:
+                        ff_label = "Frozen Flow" if iter_setup_frozen else "warm-start Flow + Temp"
+                        _log(f"[iter {it}/{n_iter}] solving {iter_setup_name} (continue from {setup_name} + {ff_label})")
+                        try:
+                            ok_solve = ipk.analyze_setup(iter_setup_name)
+                            if ok_solve is False:
+                                raise RuntimeError(f"analyze_setup('{iter_setup_name}') returned False")
+                            active_solve_setup = iter_setup_name
+                        except Exception as exc:
+                            _log(
+                                f"  [warn] continuation solve '{iter_setup_name}' failed ({exc}); "
+                                f"falling back to direct solve on '{setup_name}' (mesh preserved)."
+                            )
+                            _delete_setup_if_exists(ipk, iter_setup_name)
+                            iter_setup_ready = False
+                            continue_from_previous = False
+                            active_solve_setup = setup_name
+                            ipk.analyze_setup(setup_name)
+                    else:
+                        _log(f"[iter {it}/{n_iter}] solving {setup_name} (direct solve, mesh preserved)")
+                        ipk.analyze_setup(setup_name)
+
+                temps = read_section_temps(ipk, pipe_faces, active_solve_setup, clean_ns_map=clean_ns_map)
 
                 measured_count = 0
                 all_measured_converged = True
@@ -2050,15 +2616,38 @@ def run(
                         break
 
                     time.sleep(0.3)
-                    rebuilt = []
+                    updated_vars: list[str] = []
+                    rebuilt_bnds: list[str] = []
+                    any_boundary_edited = False
                     for hp_name, r_next in to_rebuild_emp:
-                        _delete_boundary_by_name(ipk, hp_name)
                         net = build_empirical_pipe_network(ipk, hp_name, pipe_faces[hp_name], r_next)
-                        net.create()
+                        now_param, bnd_edited = _update_pipe_network(
+                            ipk,
+                            hp_name,
+                            net,
+                            meta_var=(_meta_r_var_name(hp_name), f"{r_next:.6e}cel_per_w"),
+                            is_parameterized=bool(is_parameterized.get(hp_name, False)),
+                        )
+                        is_parameterized[hp_name] = now_param
                         built_r[hp_name] = r_next
-                        rebuilt.append(hp_name)
+                        if bnd_edited:
+                            any_boundary_edited = True
+                            rebuilt_bnds.append(hp_name)
+                        else:
+                            updated_vars.append(hp_name)
+
+                    if any_boundary_edited:
+                        baseline_flow_valid = False
+                        iter_setup_ready = False
+                        _delete_setup_if_exists(ipk, iter_setup_name)
+
                     skip_note = f" (skipped unchanged: {unchanged})" if unchanged else ""
-                    _log(f"  [rebuild] updated networks: {rebuilt}{skip_note}")
+                    if updated_vars and not rebuilt_bnds:
+                        _log(f"  [update] updated link variables in-place (mesh & baseline preserved): {updated_vars}{skip_note}")
+                    elif rebuilt_bnds and not updated_vars:
+                        _log(f"  [rebuild] updated network boundaries (mesh preserved): {rebuilt_bnds}{skip_note}")
+                    else:
+                        _log(f"  [update] variables: {updated_vars}, boundaries: {rebuilt_bnds}{skip_note}")
                 else:
                     # Selective rebuild: update only pipes whose evaluation temperature moved >= rebuild_dT_min
                     to_rebuild = [
@@ -2072,7 +2661,7 @@ def run(
                         if abs(t_next - built_temps[hp_name]) < rebuild_dT_min
                     ]
 
-                    if not to_rebuild and it > 1:
+                    if not to_rebuild:
                         # The CFD solve just completed with resistances already at T_vapor within dT_tol;
                         # mark stationary measured pipes as converged so summary & GUI reflect reality.
                         for hp_name in active_pipes:
@@ -2089,15 +2678,38 @@ def run(
                     if to_rebuild:
                         # Brief settle pause so Windows post-processor/solver handles release .asol_priv
                         time.sleep(0.3)
-                        rebuilt = []
+                        updated_vars = []
+                        rebuilt_bnds = []
+                        any_boundary_edited = False
                         for hp_name, t_next in to_rebuild:
-                            _delete_boundary_by_name(ipk, hp_name)
                             net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
-                            net.create()
+                            now_param, bnd_edited = _update_pipe_network(
+                                ipk,
+                                hp_name,
+                                net,
+                                meta_var=(_meta_temp_var_name(hp_name), f"{t_next:.6f}kel"),
+                                is_parameterized=bool(is_parameterized.get(hp_name, False)),
+                            )
+                            is_parameterized[hp_name] = now_param
                             built_temps[hp_name] = t_next
-                            rebuilt.append(hp_name)
+                            if bnd_edited:
+                                any_boundary_edited = True
+                                rebuilt_bnds.append(hp_name)
+                            else:
+                                updated_vars.append(hp_name)
+
+                        if any_boundary_edited:
+                            baseline_flow_valid = False
+                            iter_setup_ready = False
+                            _delete_setup_if_exists(ipk, iter_setup_name)
+
                         skip_note = f" (skipped unchanged: {unchanged})" if unchanged else ""
-                        _log(f"  [rebuild] updated networks: {rebuilt}{skip_note}")
+                        if updated_vars and not rebuilt_bnds:
+                            _log(f"  [update] updated link variables in-place (mesh & baseline preserved): {updated_vars}{skip_note}")
+                        elif rebuilt_bnds and not updated_vars:
+                            _log(f"  [rebuild] updated network boundaries (mesh preserved): {rebuilt_bnds}{skip_note}")
+                        else:
+                            _log(f"  [update] variables: {updated_vars}, boundaries: {rebuilt_bnds}{skip_note}")
 
             # --- Final ensemble summary --------------------------------------
             summary_rows: list[dict] = []

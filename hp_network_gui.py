@@ -641,13 +641,15 @@ class HPNetworkGUI:
         self.var_dQ_tol = tk.StringVar(value="1.0")
         self.var_relaxation = tk.StringVar(value="1.0")
         self.var_rebuild_dT_min = tk.StringVar(value="0.05")
+        self.var_continue_prev = tk.BooleanVar(value=True)
+        self.var_frozen_flow = tk.BooleanVar(value=True)
         self.var_out_log = tk.StringVar(value="results/iter_log.csv")
         self.var_out_summary = tk.StringVar(value="results/pipes_summary.csv")
         self.var_save_project = tk.BooleanVar(value=False)
 
         # Results banner & bottom status
         self.var_ensemble_summary = tk.StringVar(
-            value="No solve results yet. Click 'Build Only' or 'Build & Solve (Iterate)'."
+            value="No solve results yet. Click 'Build Only', 'Solve Only', or 'Build & Solve (Iterate)'."
         )
         self.var_status = tk.StringVar(value="Ready.")
 
@@ -874,17 +876,25 @@ class HPNetworkGUI:
             bottom,
             text="Build Only",
             style="PyAEDT.TButton",
-            command=lambda: self.start_run(build_only=True),
+            command=lambda: self.start_run(build_only=True, solve_only=False),
         )
         self.btn_build_only.grid(row=0, column=2, padx=(0, 6))
+
+        self.btn_solve_only = ttk.Button(
+            bottom,
+            text="Solve Only",
+            style="PyAEDT.TButton",
+            command=lambda: self.start_run(build_only=False, solve_only=True),
+        )
+        self.btn_solve_only.grid(row=0, column=3, padx=(0, 6))
 
         self.btn_solve = ttk.Button(
             bottom,
             text="Build & Solve (Iterate)",
             style="PyAEDT.ActionLaunch.TButton",
-            command=lambda: self.start_run(build_only=False),
+            command=lambda: self.start_run(build_only=False, solve_only=False),
         )
-        self.btn_solve.grid(row=0, column=3)
+        self.btn_solve.grid(row=0, column=4)
 
     # ------------------------------------------------------------------
     # Tab 1: Pipes & Geometry
@@ -1402,6 +1412,22 @@ class HPNetworkGUI:
             ttk.Entry(grp_conv, textvariable=var, style="PyAEDT.TEntry").grid(
                 row=idx, column=1, sticky="ew", padx=(8, 0), pady=4
             )
+
+        ttk.Checkbutton(
+            grp_conv,
+            text="Preserve mesh & continue from previous solution",
+            variable=self.var_continue_prev,
+            style="PyAEDT.TCheckbutton",
+            command=self._on_continue_prev_toggled,
+        ).grid(row=len(conv_fields), column=0, columnspan=2, sticky="w", pady=(8, 2))
+
+        ttk.Checkbutton(
+            grp_conv,
+            text="Frozen flow after iteration 1 (energy only on iter ≥ 2)",
+            variable=self.var_frozen_flow,
+            style="PyAEDT.TCheckbutton",
+            command=self._on_frozen_flow_toggled,
+        ).grid(row=len(conv_fields) + 1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         # Output CSVs
         grp_out = ttk.LabelFrame(self.tab_solver, text="CSV Outputs", style="PyAEDT.TLabelframe", padding=10)
@@ -2076,6 +2102,10 @@ class HPNetworkGUI:
             self.var_dQ_tol.set(str(conv.get("dQ_tol", 1.0)))
             self.var_relaxation.set(str(conv.get("relaxation", 1.0)))
             self.var_rebuild_dT_min.set(str(conv.get("rebuild_dT_min", 0.05)))
+            frozen = bool(conv.get("frozen_flow", self.cfg.get("frozen_flow", True)))
+            cont = bool(conv.get("continue_from_previous", self.cfg.get("continue_from_previous", True))) or frozen
+            self.var_continue_prev.set(cont)
+            self.var_frozen_flow.set(frozen)
 
             out = self.cfg.get("output") or {}
             self.var_out_log.set(str(out.get("log", "results/iter_log.csv")))
@@ -2112,6 +2142,10 @@ class HPNetworkGUI:
         conv["dQ_tol"] = float(self.var_dQ_tol.get().strip() or 1.0)
         conv["relaxation"] = float(self.var_relaxation.get().strip() or 1.0)
         conv["rebuild_dT_min"] = float(self.var_rebuild_dT_min.get().strip() or 0.05)
+        frozen = bool(self.var_frozen_flow.get())
+        cont = bool(self.var_continue_prev.get()) or frozen
+        conv["continue_from_previous"] = cont
+        conv["frozen_flow"] = frozen
 
         out = self.cfg.setdefault("output", {})
         out["log"] = self.var_out_log.get().strip() or "results/iter_log.csv"
@@ -2554,10 +2588,25 @@ class HPNetworkGUI:
     # Thread-Safe AEDT Refresh & Execution
     # ------------------------------------------------------------------
 
+    def _on_continue_prev_toggled(self) -> None:
+        if not self.var_continue_prev.get() and self.var_frozen_flow.get():
+            self.var_frozen_flow.set(False)
+
+    def _on_frozen_flow_toggled(self) -> None:
+        if self.var_frozen_flow.get() and not self.var_continue_prev.get():
+            self.var_continue_prev.set(True)
+
     def _set_busy(self, busy: bool, status_text: str = "") -> None:
         self._busy = busy
         state = "disabled" if busy else "normal"
-        for btn in (self.btn_refresh, self.btn_build_only, self.btn_solve, self.btn_load, self.btn_save):
+        for btn in (
+            self.btn_refresh,
+            self.btn_build_only,
+            self.btn_solve_only,
+            self.btn_solve,
+            self.btn_load,
+            self.btn_save,
+        ):
             btn.configure(state=state)
         if busy:
             self.progress.start(12)
@@ -2582,8 +2631,10 @@ class HPNetworkGUI:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def start_run(self, build_only: bool = False) -> None:
+    def start_run(self, build_only: bool = False, solve_only: bool = False) -> None:
         if self._busy:
+            return
+        if build_only and solve_only:
             return
         try:
             self.sync_all_to_cfg()
@@ -2603,7 +2654,12 @@ class HPNetworkGUI:
             return
 
         self.notebook.select(self.tab_run)
-        mode_str = "Build Only" if build_only else "Build & Solve (Iterate)"
+        if build_only:
+            mode_str = "Build Only"
+        elif solve_only:
+            mode_str = "Solve Only (Existing Networks)"
+        else:
+            mode_str = "Build & Solve (Iterate)"
         self.append_log(f"=== Starting {mode_str} ({len(active_pipes)} active pipe(s)) ===")
         self._set_busy(True, f"Running {mode_str}...")
 
@@ -2612,8 +2668,13 @@ class HPNetworkGUI:
 
         def _worker() -> None:
             try:
-                rows = hp.run(cfg_snapshot, build_only=build_only, log_callback=_log_cb)
-                self._msg_queue.put(("run_done", True, rows, build_only))
+                rows = hp.run(
+                    cfg_snapshot,
+                    build_only=build_only,
+                    solve_only=solve_only,
+                    log_callback=_log_cb,
+                )
+                self._msg_queue.put(("run_done", True, rows, (build_only, solve_only)))
             except Exception as exc:
                 self._msg_queue.put(("run_done", False, str(exc), traceback.format_exc()))
 
@@ -2673,12 +2734,20 @@ class HPNetworkGUI:
         self._set_busy(False)
         if ok:
             rows = payload or []
-            build_only = bool(extra)
+            if isinstance(extra, tuple) and len(extra) == 2:
+                build_only, solve_only = bool(extra[0]), bool(extra[1])
+            else:
+                build_only, solve_only = bool(extra), False
             if not build_only:
                 self.populate_results(rows)
             else:
-                self.var_ensemble_summary.set("Build Only completed — networks created and saved in Icepak.")
-            self.var_status.set("Build Only completed." if build_only else "Build & Solve completed.")
+                self.var_ensemble_summary.set("Build Only completed — networks created in Icepak.")
+            if build_only:
+                self.var_status.set("Build Only completed.")
+            elif solve_only:
+                self.var_status.set("Solve Only completed.")
+            else:
+                self.var_status.set("Build & Solve completed.")
         else:
             self.append_log(f"[ERROR] {payload}")
             if extra:

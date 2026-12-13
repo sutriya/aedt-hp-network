@@ -4,6 +4,7 @@
   "design": null,
   "setup": "Setup1",
   "build_only": false,
+  "solve_only": false,
   "initial_temperature": 350,
   "initial_power": null,
   "ns_pattern": "NS_{SEC}_{PIPE}",
@@ -13,7 +14,9 @@
     "dT_tol": 0.5,
     "dQ_tol": 1.0,
     "relaxation": 1.0,
-    "rebuild_dT_min": 0.05
+    "rebuild_dT_min": 0.05,
+    "continue_from_previous": true,
+    "frozen_flow": true
   },
 
   "output": {

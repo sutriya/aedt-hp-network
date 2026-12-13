@@ -72,8 +72,23 @@ For every enabled pipe listed in `hp_config.json` it:
      to recover `Q_evap`, `Q_adiab`, `Q_cond` (`Q_evap + Q_adiab == Q_cond`),
      and `T_vapor`.
    - Applies optional under-relaxation (`convergence.relaxation`) and
-     **selective rebuild** (`convergence.rebuild_dT_min`), recreating only the
-     pipes whose evaluation temperature actually changed.
+     **selective update** (`convergence.rebuild_dT_min`), updating only the
+     pipes whose operating state actually changed.
+   - **Solver acceleration** (`continue_from_previous` & `frozen_flow`):
+     - Every created R-link is parameterized with a local design variable
+       (`_hp_<link>`) so iterations `2..N` update resistances in-place via
+       `SetVariableValue` without deleting/editing boundaries, preserving the
+       mesh and Iteration 1's solved baseline solution.
+     - Iteration 1 solves the user's base setup (full `Flow + Temperature`).
+       Iterations `2..N` run on an automatically cloned helper setup
+       `<Setup>_HP_Iter` linked via `RestartSoln` to Iteration 1's solved
+       baseline (`ForceSourceToSolve=False`, `PreservePartnerSoln=True`),
+       enabling **Frozen Flow Simulation** (energy equation only) when
+       `frozen_flow` is enabled and the base setup includes flow.
+     - **Solve Only** mode (`solve_only: true` or the GUI **Solve Only** button)
+       skips initial network creation when active pipe boundaries already exist
+       in Icepak, recovers parameterized resistance/temperature metadata, and
+       starts solving directly.
    - Stops cleanly once all active pipes satisfy `|dT_vapor| < dT_tol` and
      `max(|dQ_evap|, |dQ_cond|) < dQ_tol` (keeping the converged networks and
      solution intact), flags any reverse heat flow (`Q_evap < 0`), and writes
@@ -216,12 +231,14 @@ toggle, no extra pip packages required).
     `R_tot(Q)` range and `Q0` operating point) live as you edit.
 - **Tab 2 — Solver & Output**: select the Icepak setup, optional project/design,
   global initial temperature, `ns_pattern`, coupled convergence controls
-  (`n_max_iter`, `dT_tol`, `dQ_tol`, `relaxation`, `rebuild_dT_min`), and CSV
-  output paths.
+  (`n_max_iter`, `dT_tol`, `dQ_tol`, `relaxation`, `rebuild_dT_min`),
+  solver acceleration checkboxes (**Preserve mesh & continue from previous
+  solution**, **Frozen flow after iteration 1**), and CSV output paths.
 - **Tab 3 — Run & Results**: displays the ensemble `ΣQ` summary, per-pipe
-  results table (highlighting any reverse-flow pipes), and live scrolling
-  execution log streamed from a background thread via **Build Only** or
-  **Build & Solve (Iterate)**.
+  results table (highlighting any reverse-flow or dryout pipes), and live
+  scrolling execution log streamed from a background thread via **Build Only**,
+  **Solve Only** (runs on existing Icepak networks without rebuilding before
+  iteration 1), or **Build & Solve (Iterate)**.
 
 ## Running headless / script-only inside AEDT
 
@@ -242,7 +259,10 @@ To build the networks without solving, set `"build_only": true` in
   `"empirical"`.
 - `project`, `design`, `setup` — optional project/design selection in the
   active AEDT window (`null` uses the currently active ones) and setup name.
-- `build_only` — if `true`, builds networks and saves without solving.
+- `build_only` — if `true`, builds networks without solving.
+- `solve_only` — if `true`, skips initial network creation (verifying that all
+  active pipe Network BCs already exist in Icepak) and launches the iterative
+  solver directly.
 - `save_project` — if `true`, calls `ipk.save_project()` once at the end of a run
   (default `false` to avoid AEDT `.asol_priv.semaphore` lock contention during
   interactive sessions).
@@ -255,8 +275,14 @@ To build the networks without solving, set `"build_only": true` in
 - `convergence`:
   - `n_max_iter`, `dT_tol`, `dQ_tol` — ensemble iteration stopping criteria.
   - `relaxation` — under-relaxation factor in `(0, 1]` (default `1.0`).
-  - `rebuild_dT_min` — minimum `|ΔT_eval|` (K) to rebuild a pipe's Network BC
+  - `rebuild_dT_min` — minimum `|ΔT_eval|` (K) to update a pipe's resistances
     between iterations (default `0.05`).
+  - `continue_from_previous` — if `true` (default), reuses the mesh and
+    continues iterations `2..N` from Iteration 1's solved setup via
+    `RestartSoln` on `<Setup>_HP_Iter`.
+  - `frozen_flow` — if `true` (default), enables `Frozen Flow Simulation`
+    (solves energy equation only) on iterations `2..N` whenever the base setup
+    includes fluid flow.
 - `presets` / `defaults` — reusable templates merged into each pipe under `pipes`.
 - `pipes.<name>.enabled` — if `false`, skips the pipe and removes any existing
   Network BC with that name from the Icepak design.
