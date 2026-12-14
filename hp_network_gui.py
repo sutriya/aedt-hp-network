@@ -479,18 +479,27 @@ def _fmt_sci(val: Any) -> str:
         return str(val)
 
 
-def _normalize_gui_dim(raw: str, default_unit: str = "mm") -> str:
-    """Append ``default_unit`` when the user types a bare number without a unit suffix."""
-    s = raw.strip()
+def _dim_to_mm_str(val: Any) -> str:
+    """Format a config dimension as a plain millimeter number string for GUI entry fields."""
+    if val is None or val == "":
+        return ""
+    try:
+        mm = hp.to_meter(val) * 1e3
+        return f"{mm:.10g}"
+    except Exception:
+        return str(val).strip()
+
+
+def _mm_entry_to_dim(raw: str) -> str:
+    """Convert a plain millimeter number typed in the GUI into a ``<val>mm`` config string."""
+    s = raw.strip().replace(",", ".")
     if not s:
         return ""
     try:
-        _mag, unit = hp._parse_str_unit(s)
+        val = float(s)
     except ValueError:
         return s
-    if unit == "":
-        return f"{s}{default_unit}"
-    return s
+    return f"{val:.10g}mm"
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1091,7 @@ class HPNetworkGUI:
 
         # --- Card 2A: Analytical Geometry & Materials ---
         self.grp_gm = ttk.LabelFrame(
-            right, text="Cross-Section Geometry & Materials", style="PyAEDT.TLabelframe", padding=8
+            right, text="Cross-Section Geometry (mm) & Materials", style="PyAEDT.TLabelframe", padding=8
         )
         grp_gm = self.grp_gm
         grp_gm.grid(row=1, column=0, sticky="ew", pady=(0, 6))
@@ -1128,9 +1137,6 @@ class HPNetworkGUI:
         ttk.Label(geo, text="L_cond:", style="PyAEDT.TLabel").grid(row=2, column=0, sticky="w", pady=2)
         ttk.Entry(geo, textvariable=self.var_L_cond, style="PyAEDT.TEntry", width=11).grid(
             row=2, column=1, sticky="ew", padx=(4, 8), pady=2
-        )
-        ttk.Label(geo, text="(default unit: mm)", style="PyAEDT.Muted.TLabel").grid(
-            row=2, column=2, columnspan=2, sticky="w", padx=(4, 0), pady=2
         )
 
         # Dynamic shape container
@@ -1675,21 +1681,21 @@ class HPNetworkGUI:
             self.var_shape.set(shape)
             self._show_shape_frame(shape)
 
-            self.var_L_evap.set(str(dims.get("L_evap", DEFAULT_ROUNDED_RECT_DIMS["L_evap"])))
-            self.var_L_adiab.set(str(dims.get("L_adiab", DEFAULT_ROUNDED_RECT_DIMS["L_adiab"])))
-            self.var_L_cond.set(str(dims.get("L_cond", DEFAULT_ROUNDED_RECT_DIMS["L_cond"])))
+            self.var_L_evap.set(_dim_to_mm_str(dims.get("L_evap", DEFAULT_ROUNDED_RECT_DIMS["L_evap"])))
+            self.var_L_adiab.set(_dim_to_mm_str(dims.get("L_adiab", DEFAULT_ROUNDED_RECT_DIMS["L_adiab"])))
+            self.var_L_cond.set(_dim_to_mm_str(dims.get("L_cond", DEFAULT_ROUNDED_RECT_DIMS["L_cond"])))
 
-            self.var_width.set(str(dims.get("width", DEFAULT_ROUNDED_RECT_DIMS["width"])))
-            self.var_height.set(str(dims.get("height", DEFAULT_ROUNDED_RECT_DIMS["height"])))
+            self.var_width.set(_dim_to_mm_str(dims.get("width", DEFAULT_ROUNDED_RECT_DIMS["width"])))
+            self.var_height.set(_dim_to_mm_str(dims.get("height", DEFAULT_ROUNDED_RECT_DIMS["height"])))
             rc_val = dims.get("r_corner", DEFAULT_ROUNDED_RECT_DIMS["r_corner"])
-            self.var_r_corner.set("" if rc_val is None else str(rc_val))
-            self.var_t_wall.set(str(dims.get("t_wall", DEFAULT_ROUNDED_RECT_DIMS["t_wall"])))
-            self.var_t_wick.set(str(dims.get("t_wick", DEFAULT_ROUNDED_RECT_DIMS["t_wick"])))
+            self.var_r_corner.set("" if rc_val is None else _dim_to_mm_str(rc_val))
+            self.var_t_wall.set(_dim_to_mm_str(dims.get("t_wall", DEFAULT_ROUNDED_RECT_DIMS["t_wall"])))
+            self.var_t_wick.set(_dim_to_mm_str(dims.get("t_wick", DEFAULT_ROUNDED_RECT_DIMS["t_wick"])))
             self.var_cfd_sharp_box.set(bool(dims.get("cfd_sharp_box", True)))
 
-            self.var_r_wall_out.set(str(dims.get("r_wall_out", DEFAULT_CIRCULAR_DIMS["r_wall_out"])))
-            self.var_r_wall_in.set(str(dims.get("r_wall_in", DEFAULT_CIRCULAR_DIMS["r_wall_in"])))
-            self.var_r_vapor.set(str(dims.get("r_vapor", DEFAULT_CIRCULAR_DIMS["r_vapor"])))
+            self.var_r_wall_out.set(_dim_to_mm_str(dims.get("r_wall_out", DEFAULT_CIRCULAR_DIMS["r_wall_out"])))
+            self.var_r_wall_in.set(_dim_to_mm_str(dims.get("r_wall_in", DEFAULT_CIRCULAR_DIMS["r_wall_in"])))
+            self.var_r_vapor.set(_dim_to_mm_str(dims.get("r_vapor", DEFAULT_CIRCULAR_DIMS["r_vapor"])))
 
             self.var_wall_k.set(str(mats.get("wall_k", 385.0)))
             self.var_k_wick_solid.set(str(mats.get("k_wick_solid", 385.0)))
@@ -1959,22 +1965,22 @@ class HPNetworkGUI:
         """Collect dims, materials, include_axial from the current form fields."""
         shape = self.var_shape.get()
         dims: dict[str, Any] = {
-            "L_evap": _normalize_gui_dim(self.var_L_evap.get()),
-            "L_adiab": _normalize_gui_dim(self.var_L_adiab.get()) or "0mm",
-            "L_cond": _normalize_gui_dim(self.var_L_cond.get()),
+            "L_evap": _mm_entry_to_dim(self.var_L_evap.get()),
+            "L_adiab": _mm_entry_to_dim(self.var_L_adiab.get()) or "0mm",
+            "L_cond": _mm_entry_to_dim(self.var_L_cond.get()),
         }
         if shape == "circle":
-            dims["r_wall_out"] = _normalize_gui_dim(self.var_r_wall_out.get())
-            dims["r_wall_in"] = _normalize_gui_dim(self.var_r_wall_in.get())
-            dims["r_vapor"] = _normalize_gui_dim(self.var_r_vapor.get())
+            dims["r_wall_out"] = _mm_entry_to_dim(self.var_r_wall_out.get())
+            dims["r_wall_in"] = _mm_entry_to_dim(self.var_r_wall_in.get())
+            dims["r_vapor"] = _mm_entry_to_dim(self.var_r_vapor.get())
         else:
-            dims["width"] = _normalize_gui_dim(self.var_width.get())
-            dims["height"] = _normalize_gui_dim(self.var_height.get())
-            rc_str = _normalize_gui_dim(self.var_r_corner.get())
+            dims["width"] = _mm_entry_to_dim(self.var_width.get())
+            dims["height"] = _mm_entry_to_dim(self.var_height.get())
+            rc_str = _mm_entry_to_dim(self.var_r_corner.get())
             if rc_str:
                 dims["r_corner"] = rc_str
-            dims["t_wall"] = _normalize_gui_dim(self.var_t_wall.get())
-            dims["t_wick"] = _normalize_gui_dim(self.var_t_wick.get())
+            dims["t_wall"] = _mm_entry_to_dim(self.var_t_wall.get())
+            dims["t_wick"] = _mm_entry_to_dim(self.var_t_wick.get())
             dims["cfd_sharp_box"] = bool(self.var_cfd_sharp_box.get())
 
         def _parse_float(s: str, default: float) -> float:
