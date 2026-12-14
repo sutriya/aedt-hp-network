@@ -986,7 +986,7 @@ class HPNetworkGUI:
         )
 
         btn_row2 = ttk.Frame(left, style="PyAEDT.TFrame")
-        btn_row2.grid(row=2, column=0, sticky="ew", pady=(2, 0))
+        btn_row2.grid(row=2, column=0, sticky="ew", pady=(2, 2))
         ttk.Button(
             btn_row2, text="Enable / Disable", style="PyAEDT.TButton", command=self.toggle_pipe_enabled
         ).pack(side="left", expand=True, fill="x", padx=(0, 2))
@@ -997,6 +997,16 @@ class HPNetworkGUI:
             command=self.autodetect_pipes_from_ns,
         )
         self.btn_autodetect.pack(side="left", expand=True, fill="x", padx=(2, 0))
+
+        btn_row3 = ttk.Frame(left, style="PyAEDT.TFrame")
+        btn_row3.grid(row=3, column=0, sticky="ew", pady=(2, 0))
+        self.btn_split_bulk = ttk.Button(
+            btn_row3,
+            text="Split Bulk NS (Evap / Cond)...",
+            style="PyAEDT.TButton",
+            command=self.open_split_bulk_ns_dialog,
+        )
+        self.btn_split_bulk.pack(side="left", expand=True, fill="x")
 
         # Right column: Selected Pipe Editor + Live Preview
         right = ttk.Frame(self.tab_pipes, style="PyAEDT.TFrame")
@@ -1656,9 +1666,9 @@ class HPNetworkGUI:
             init_q = raw.get("initial_power")
             self.var_pipe_init_q.set("" if init_q is None else str(init_q))
 
-            self.var_ns_evap.set(str(ns.get("evap", "")))
-            self.var_ns_adiab.set(str(ns.get("adiab", "")))
-            self.var_ns_cond.set(str(ns.get("cond", "")))
+            self.var_ns_evap.set(self._format_ns_value(ns.get("evap", "")))
+            self.var_ns_adiab.set(self._format_ns_value(ns.get("adiab", "")))
+            self.var_ns_cond.set(self._format_ns_value(ns.get("cond", "")))
             self._update_ns_hint(hp_name)
 
             shape = _pipe_shape(dims)
@@ -2006,11 +2016,11 @@ class HPNetworkGUI:
             except ValueError:
                 entry["initial_temperature"] = init_t_str
 
-        ns: dict[str, str] = {}
+        ns: dict[str, Any] = {}
         for key, var in (("evap", self.var_ns_evap), ("adiab", self.var_ns_adiab), ("cond", self.var_ns_cond)):
-            val = var.get().strip()
-            if val:
-                ns[key] = val
+            parsed_ns = self._parse_ns_value(var.get())
+            if parsed_ns:
+                ns[key] = parsed_ns
         if ns:
             entry["named_selections"] = ns
 
@@ -2434,6 +2444,193 @@ class HPNetworkGUI:
         self.var_status.set(f"Auto-detected {len(discovered)} pipe(s): {added} added, {updated} updated.")
         return len(discovered)
 
+    @staticmethod
+    def _format_ns_value(val: Any) -> str:
+        if isinstance(val, list):
+            return "[" + ", ".join(str(int(x)) for x in val) + "]"
+        return "" if val is None else str(val)
+
+    @staticmethod
+    def _parse_ns_value(raw: str) -> str | list[int] | None:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        if s.startswith("[") and s.endswith("]"):
+            inner = s[1:-1].strip()
+            if inner:
+                parts = [p.strip() for p in inner.split(",")]
+                if all(p.lstrip("-").isdigit() for p in parts):
+                    return [int(p) for p in parts]
+        return s
+
+    @staticmethod
+    def _guess_bulk_ns(ns_list: list[str], section_key: str) -> str:
+        """Pick the most likely bulk Named Selection for ``section_key`` ('evap', 'cond', 'adiab')."""
+        cands = [n for n in ns_list if section_key in n.lower()]
+        if not cands:
+            return ""
+        for kw in ("all", "bulk", "array", "pipes"):
+            for n in cands:
+                if kw in n.lower():
+                    return n
+        return cands[0]
+
+    def open_split_bulk_ns_dialog(self) -> None:
+        """Open a modal dialog to split bulk Evap/Cond/(Adiab) Named Selections by body."""
+        if self._busy:
+            return
+        if not self.aedt_ns:
+            msg = "No Named Selections loaded from AEDT. Click 'Refresh from AEDT' first."
+            self.var_status.set(msg)
+            if self.show_dialogs:
+                messagebox.showinfo("Split Bulk NS", msg, parent=self.root)
+            return
+
+        colors = self.theme.dark if self.theme_name == "dark" else self.theme.light
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Split Bulk Named Selections by Pipe Body")
+        dlg.configure(bg=colors["widget_bg"])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, style="PyAEDT.TFrame", padding=14)
+        frm.grid(row=0, column=0, sticky="nsew")
+        frm.grid_columnconfigure(1, weight=1)
+
+        ttk.Label(
+            frm,
+            text=(
+                "Select one bulk Named Selection for all evaporator faces and one for all\n"
+                "condenser faces. Faces are grouped automatically by their 3D pipe body."
+            ),
+            style="PyAEDT.Muted.TLabel",
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        var_evap = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "evap"))
+        var_cond = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "cond"))
+        var_adiab = tk.StringVar(
+            value="" if self._active_mode == "empirical" else self._guess_bulk_ns(self.aedt_ns, "adiab")
+        )
+        presets = sorted((self.cfg.get("presets") or {}).keys())
+        auto_preset_label = "(Default / Auto)"
+        var_preset = tk.StringVar(value=auto_preset_label)
+        var_create_ns = tk.BooleanVar(value=True)
+        var_replace = tk.BooleanVar(value=False)
+
+        ttk.Label(frm, text="Bulk Evaporator NS:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            frm, textvariable=var_evap, values=self.aedt_ns, style="PyAEDT.TCombobox", width=34
+        ).grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        ttk.Label(frm, text="Bulk Condenser NS:", style="PyAEDT.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            frm, textvariable=var_cond, values=self.aedt_ns, style="PyAEDT.TCombobox", width=34
+        ).grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        ttk.Label(frm, text="Bulk Adiabatic NS (opt.):", style="PyAEDT.TLabel").grid(
+            row=3, column=0, sticky="w", pady=4
+        )
+        cb_adiab = ttk.Combobox(
+            frm,
+            textvariable=var_adiab,
+            values=[""] + self.aedt_ns,
+            style="PyAEDT.TCombobox",
+            width=34,
+            state="disabled" if self._active_mode == "empirical" else "normal",
+        )
+        cb_adiab.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        ttk.Label(frm, text="Preset for new pipes:", style="PyAEDT.TLabel").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            frm,
+            textvariable=var_preset,
+            values=[auto_preset_label] + presets,
+            state="readonly",
+            style="PyAEDT.TCombobox",
+            width=34,
+        ).grid(row=4, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        ttk.Checkbutton(
+            frm,
+            text="Create per-pipe Named Selections in AEDT (NS_{SEC}_{PIPE})",
+            variable=var_create_ns,
+            style="PyAEDT.TCheckbutton",
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 2))
+
+        ttk.Checkbutton(
+            frm,
+            text="Replace existing pipe list in GUI",
+            variable=var_replace,
+            style="PyAEDT.TCheckbutton",
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 10))
+
+        btns = ttk.Frame(frm, style="PyAEDT.TFrame")
+        btns.grid(row=7, column=0, columnspan=2, sticky="e")
+
+        def _on_ok() -> None:
+            ev = var_evap.get().strip()
+            co = var_cond.get().strip()
+            ad = "" if self._active_mode == "empirical" else var_adiab.get().strip()
+            if not ev or not co:
+                if self.show_dialogs:
+                    messagebox.showerror(
+                        "Split Bulk NS", "Please select both Evaporator and Condenser Named Selections.", parent=dlg
+                    )
+                return
+            pr = var_preset.get()
+            preset_val = None if pr == auto_preset_label else pr
+            dlg.destroy()
+            self.split_bulk_ns_async(
+                evap_ns=ev,
+                cond_ns=co,
+                adiab_ns=ad or None,
+                preset_name=preset_val,
+                create_ns_in_aedt=bool(var_create_ns.get()),
+                replace_existing=bool(var_replace.get()),
+            )
+
+        ttk.Button(btns, text="Cancel", style="PyAEDT.TButton", command=dlg.destroy).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Split & Import", style="PyAEDT.ActionLaunch.TButton", command=_on_ok).pack(side="left")
+
+    def split_bulk_ns_async(
+        self,
+        evap_ns: str,
+        cond_ns: str,
+        adiab_ns: str | None = None,
+        preset_name: str | None = None,
+        create_ns_in_aedt: bool = True,
+        replace_existing: bool = False,
+    ) -> None:
+        """Split bulk Named Selections by owning 3D body in a background thread."""
+        if self._busy:
+            return
+        self._commit_current_pipe(refresh_tree=False)
+        proj = self.var_project.get().strip() or None
+        des = self.var_design.get().strip() or None
+        pattern = self.var_ns_pattern.get().strip() or "NS_{SEC}_{PIPE}"
+        eff_adiab = None if self._active_mode == "empirical" else (adiab_ns or None)
+
+        self._set_busy(True, f"Splitting bulk NS ({evap_ns}, {cond_ns}) by 3D pipe body...")
+
+        def _worker() -> None:
+            try:
+                res = hp.inspect_and_split_bulk_ns(
+                    evap_ns=evap_ns,
+                    cond_ns=cond_ns,
+                    adiab_ns=eff_adiab,
+                    ns_pattern=pattern,
+                    create_ns_in_aedt=create_ns_in_aedt,
+                    project=proj,
+                    design=des,
+                )
+                self._msg_queue.put(("bulk_split_done", True, res, (preset_name, replace_existing)))
+            except Exception as exc:
+                self._msg_queue.put(("bulk_split_done", False, str(exc), None))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     # ------------------------------------------------------------------
     # JSON Load / Save
     # ------------------------------------------------------------------
@@ -2606,6 +2803,7 @@ class HPNetworkGUI:
             self.btn_solve,
             self.btn_load,
             self.btn_save,
+            self.btn_split_bulk,
         ):
             btn.configure(state=state)
         if busy:
@@ -2690,6 +2888,8 @@ class HPNetworkGUI:
                 elif kind == "refresh_done":
                     ok, payload = item[1], item[2]
                     self._handle_refresh_done(ok, payload)
+                elif kind == "bulk_split_done":
+                    self._handle_bulk_split_done(item[1], item[2], item[3])
                 elif kind == "run_done":
                     ok = item[1]
                     if ok:
@@ -2729,6 +2929,64 @@ class HPNetworkGUI:
             f"Connected to {self.aedt_project}/{self.aedt_design}: "
             f"{len(self.aedt_setups)} setup(s), {len(self.aedt_ns)} Named Selection(s)."
         )
+
+    def _handle_bulk_split_done(self, ok: bool, payload: Any, meta: Any) -> None:
+        self._set_busy(False)
+        if not ok:
+            self.var_status.set(f"Split Bulk NS failed: {payload}")
+            if self.show_dialogs:
+                messagebox.showerror("Split Bulk NS", str(payload), parent=self.root)
+            return
+
+        preset_name, replace_existing = meta if isinstance(meta, tuple) else (None, False)
+        new_ns_list = list(payload.get("named_selections") or [])
+        if new_ns_list:
+            self.aedt_ns = new_ns_list
+            ns_vals = [""] + self.aedt_ns
+            self.cb_ns_evap["values"] = ns_vals
+            self.cb_ns_adiab["values"] = ns_vals
+            self.cb_ns_cond["values"] = ns_vals
+
+        discovered: dict[str, dict[str, Any]] = payload.get("pipes") or {}
+        if replace_existing:
+            self.cfg["pipes"] = {}
+            self._selected_pipe = None
+        pipes = self.cfg.setdefault("pipes", {})
+
+        added = 0
+        updated = 0
+        for hp_name, sec_map in discovered.items():
+            if hp_name in pipes:
+                pipes[hp_name]["enabled"] = True
+                pipes[hp_name]["named_selections"] = dict(sec_map)
+                if preset_name:
+                    pipes[hp_name]["preset"] = preset_name
+                updated += 1
+            else:
+                entry = self._default_new_pipe_entry()
+                if preset_name:
+                    entry = {"preset": preset_name, "enabled": True}
+                entry["named_selections"] = dict(sec_map)
+                pipes[hp_name] = entry
+                added += 1
+
+        first_found = next(iter(discovered.keys()), None)
+        self._refresh_pipes_tree(select_name=first_found, select_first=True)
+
+        incomplete = payload.get("incomplete_bodies") or {}
+        created_ns = payload.get("created_ns") or []
+        inc_note = f" (skipped incomplete bodies: {list(incomplete.keys())})" if incomplete else ""
+        ns_note = f", created {len(created_ns)} NS in AEDT" if created_ns else " (face IDs stored directly)"
+        summary = f"Bulk NS split: {len(discovered)} pipe(s) ({added} added, {updated} updated{ns_note}){inc_note}."
+        self.var_status.set(summary)
+        self.append_log(f"[bulk-ns] {summary}")
+        if incomplete and self.show_dialogs:
+            details = "\n".join(f"• {b}: only {', '.join(secs)}" for b, secs in incomplete.items())
+            messagebox.showwarning(
+                "Split Bulk NS — Incomplete Bodies",
+                f"Imported {len(discovered)} complete pipe(s), skipped incomplete bodies:\n\n{details}",
+                parent=self.root,
+            )
 
     def _handle_run_done(self, ok: bool, payload: Any, extra: Any) -> None:
         self._set_busy(False)

@@ -111,6 +111,32 @@ Each section may contain multiple faces; per-face R-links are split in
 parallel by face area so the total section resistance matches the computed
 value. No two pipes may share the same CAD face ID.
 
+### Bulk Named Selections for Pipe Arrays (2–3 selections for all pipes)
+
+When modelling an array of heat pipes where each pipe is a separate 3D body,
+you do **not** need to create separate Named Selections for every pipe. Create
+just **2 bulk Named Selections** (or 3 if adiabatic faces are needed):
+- e.g. `NS_EVAP_ALL` — all evaporator faces of all heat pipes;
+- e.g. `NS_COND_ALL` — all condenser faces of all heat pipes;
+- *(optional)* `NS_ADIAB_ALL` — all adiabatic faces of all heat pipes.
+
+Then either:
+- Click **Split Bulk NS (Evap / Cond)...** in the GUI (Tab 1) to automatically
+  group faces by owning 3D body (`oEditor.GetObjectNameByFaceID`), optionally
+  create clean per-pipe Named Selections (`NS_{SEC}_{PIPE}`) in AEDT for
+  zero-overhead batch `FieldSummary`, and import all pipes with a chosen preset;
+- Or define `"bulk_named_selections"` in `hp_config.json` for headless runs:
+
+```json
+"bulk_named_selections": {
+  "evap": "NS_EVAP_ALL",
+  "cond": "NS_COND_ALL",
+  "adiab": null,
+  "preset": "cu_water_flat_12x4",
+  "create_ns_in_aedt": true
+}
+```
+
 ## Multi-pipe & cross-section configuration (`hp_config.json`)
 
 Shared pipe templates live under `presets` (and/or `defaults`). Each entry in
@@ -217,9 +243,10 @@ toggle, no extra pip packages required).
 - **Tab 1 — Pipes & Geometry**:
   - Choose the global **Calculation Mode** (`Analytical (Geometry & Materials)`
     or `Empirical Curve dT(Q) [Adiabatic OFF]`) once for all pipes in the run.
-  - Manage multiple pipes (`+ Add`, `Clone`, `Delete`, `Enable / Disable`) or
-    click **Auto-detect NS** to discover pipes automatically from AEDT Named
-    Selections matching `ns_pattern`.
+  - Manage multiple pipes (`+ Add`, `Clone`, `Delete`, `Enable / Disable`),
+    click **Auto-detect NS** to discover pipes from per-pipe Named Selections,
+    or click **Split Bulk NS (Evap / Cond)...** to split 2–3 array-wide Named
+    Selections automatically by each face's owning 3D pipe body.
   - In **Analytical** mode: switch between **Rounded Rect (CFD Box)** and
     **Circular** cross-sections, assign/edit reusable **Presets**, apply
     built-in working-fluid material templates (Copper+Water, Aluminum+Ammonia,

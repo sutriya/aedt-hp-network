@@ -709,6 +709,14 @@ def resolve_named_selection_faces(ipk, ns_name) -> list[int]:
     """Resolve a named selection (or a raw list of face ids) to face ids."""
     if isinstance(ns_name, list):
         return [int(x) for x in ns_name]
+    if isinstance(ns_name, str):
+        s_trim = ns_name.strip()
+        if s_trim.startswith("[") and s_trim.endswith("]"):
+            inner = s_trim[1:-1].strip()
+            if inner:
+                parts = [p.strip() for p in inner.split(",")]
+                if all(re.match(r"^-?\d+$", p) for p in parts):
+                    return [int(p) for p in parts]
 
     # Primary path: AEDT >= 2026.1 Named Selections
     getter = getattr(ipk.modeler, "get_named_selection_objects", None)
@@ -1985,6 +1993,242 @@ def _resolve_out_path(path_str: str, base_dir: str) -> str:
     return path_str if os.path.isabs(path_str) else os.path.join(base_dir, path_str)
 
 
+def _list_named_selections(ipk) -> list[str]:
+    """Return sorted list of all Named Selection / FaceList names in the active design."""
+    ns_names: set[str] = set()
+    get_ns = getattr(ipk.modeler, "get_named_selections", None)
+    if callable(get_ns):
+        try:
+            for n in get_ns() or []:
+                if n:
+                    ns_names.add(str(n))
+        except Exception:
+            pass
+    oeditor = getattr(ipk, "oeditor", None) or getattr(ipk.modeler, "oeditor", None)
+    if oeditor is not None:
+        get_all = getattr(oeditor, "GetAllNamedSelections", None)
+        if callable(get_all):
+            try:
+                for n in get_all() or []:
+                    if n:
+                        ns_names.add(str(n))
+            except Exception:
+                pass
+    try:
+        for sel in getattr(ipk.modeler, "user_lists", None) or []:
+            name = getattr(sel, "name", None)
+            if name:
+                ns_names.add(str(name))
+    except Exception:
+        pass
+    return sorted(ns_names)
+
+
+def _get_object_name_by_face_id(ipk, face_id: int) -> str:
+    """Return the owning 3D body/object name for ``face_id`` in the Icepak modeler."""
+    fid = int(face_id)
+    for ed in (getattr(ipk, "oeditor", None), getattr(getattr(ipk, "modeler", None), "oeditor", None)):
+        get_obj = getattr(ed, "GetObjectNameByFaceID", None)
+        if callable(get_obj):
+            try:
+                name = get_obj(fid)
+                if name:
+                    return str(name)
+            except Exception:
+                pass
+
+    get_from_face = getattr(getattr(ipk, "modeler", None), "get_object_from_face", None)
+    if callable(get_from_face):
+        try:
+            obj = get_from_face(fid)
+            if isinstance(obj, str) and obj:
+                return obj
+            nm = getattr(obj, "name", None)
+            if nm:
+                return str(nm)
+        except Exception:
+            pass
+
+    raise ValueError(f"Could not determine owning body/object name for face ID {fid}.")
+
+
+def _ensure_named_selection(
+    ipk,
+    name: str,
+    face_ids: list[int],
+    existing_ns: set[str] | None = None,
+) -> None:
+    """Create (or replace if already present) a face Named Selection in AEDT."""
+    known = existing_ns if existing_ns is not None else set(_list_named_selections(ipk))
+    if name in known:
+        oeditor = getattr(ipk, "oeditor", None) or getattr(getattr(ipk, "modeler", None), "oeditor", None)
+        if oeditor is not None and hasattr(oeditor, "Delete"):
+            try:
+                oeditor.Delete(["NAME:Selections", "Selections:=", name])
+            except Exception:
+                pass
+        known.discard(name)
+    _create_temp_face_selection(ipk, list(face_ids), name)
+    known.add(name)
+
+
+def _natural_sort_key(name: str):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(name))]
+
+
+def split_bulk_named_selections(
+    ipk,
+    evap_ns: str,
+    cond_ns: str,
+    adiab_ns: str | None = None,
+    ns_pattern: str = "NS_{SEC}_{PIPE}",
+    create_ns_in_aedt: bool = True,
+) -> dict:
+    """Split bulk Named Selections (all evaporators / all condensers / optional all adiabatics)
+    into per-pipe sections grouped by each face's owning 3D body via ``GetObjectNameByFaceID``.
+
+    When ``create_ns_in_aedt=True`` (recommended), creates clean per-pipe Named Selections in
+    AEDT using ``ns_pattern`` (e.g. ``NS_EVAP_<BodyName>``, ``NS_COND_<BodyName>``) so batch
+    ``FieldSummary`` runs with zero modeler edits during solver iterations. When ``False``,
+    returns raw per-pipe face ID lists directly.
+    """
+    if not evap_ns or not str(evap_ns).strip():
+        raise ValueError("Bulk evaporator Named Selection is required.")
+    if not cond_ns or not str(cond_ns).strip():
+        raise ValueError("Bulk condenser Named Selection is required.")
+
+    sec_inputs: list[tuple[str, str]] = [
+        ("evap", str(evap_ns).strip()),
+        ("cond", str(cond_ns).strip()),
+    ]
+    if adiab_ns and str(adiab_ns).strip():
+        sec_inputs.append(("adiab", str(adiab_ns).strip()))
+
+    grouped: dict[str, dict[str, list[int]]] = {}
+    for sec, ns_name in sec_inputs:
+        face_ids = resolve_named_selection_faces(ipk, ns_name)
+        for fid in face_ids:
+            obj_name = _get_object_name_by_face_id(ipk, fid)
+            sec_list = grouped.setdefault(obj_name, {}).setdefault(sec, [])
+            if fid not in sec_list:
+                sec_list.append(fid)
+
+    if not grouped:
+        raise ValueError(
+            f"No faces resolved from bulk Named Selections (evap={evap_ns!r}, cond={cond_ns!r})."
+        )
+
+    complete_faces: dict[str, dict[str, list[int]]] = {}
+    incomplete_bodies: dict[str, list[str]] = {}
+
+    for obj_name in sorted(grouped, key=_natural_sort_key):
+        secs = grouped[obj_name]
+        evap_list = list(secs.get("evap") or [])
+        cond_list = list(secs.get("cond") or [])
+        adiab_list = list(secs.get("adiab") or [])
+
+        overlap_ec = set(evap_list) & set(cond_list)
+        if overlap_ec:
+            raise ValueError(
+                f"Body {obj_name!r}: face IDs {sorted(overlap_ec)} appear in both bulk evap ({evap_ns!r}) "
+                f"and bulk cond ({cond_ns!r}) Named Selections."
+            )
+
+        if not evap_list or not cond_list:
+            present = [s for s in ("evap", "adiab", "cond") if secs.get(s)]
+            incomplete_bodies[obj_name] = present
+            continue
+
+        taken = set(evap_list) | set(cond_list)
+        if adiab_list:
+            dropped = [f for f in adiab_list if f in taken]
+            if dropped:
+                _log(f"[warn] bulk split {obj_name}/adiab: faces overlapping evap/cond skipped: {dropped}")
+            adiab_list = [f for f in adiab_list if f not in taken]
+
+        entry: dict[str, list[int]] = {"evap": evap_list, "cond": cond_list}
+        if adiab_list:
+            entry["adiab"] = adiab_list
+        complete_faces[obj_name] = entry
+
+    if not complete_faces:
+        details = ", ".join(f"{b}({','.join(s)})" for b, s in incomplete_bodies.items())
+        raise ValueError(
+            f"No heat pipe body had both evap and cond faces across {evap_ns!r} and {cond_ns!r}. "
+            f"Incomplete bodies found: {details or 'none'}."
+        )
+
+    # Validate pattern usability
+    use_pattern = ns_pattern if ("{SEC}" in ns_pattern or "{sec}" in ns_pattern) and (
+        "{PIPE}" in ns_pattern or "{pipe}" in ns_pattern
+    ) else "NS_{SEC}_{PIPE}"
+
+    existing_ns = set(_list_named_selections(ipk))
+    pipes_ns: dict[str, dict[str, str | list[int]]] = {}
+    created_ns: list[str] = []
+
+    for pipe_name, sec_map in complete_faces.items():
+        pipes_ns[pipe_name] = {}
+        for sec, fids in sec_map.items():
+            if create_ns_in_aedt:
+                target_ns = use_pattern.format(
+                    PIPE=pipe_name,
+                    pipe=pipe_name.lower(),
+                    SEC=sec.upper(),
+                    sec=sec.lower(),
+                )
+                _ensure_named_selection(ipk, target_ns, fids, existing_ns=existing_ns)
+                pipes_ns[pipe_name][sec] = target_ns
+                created_ns.append(target_ns)
+            else:
+                pipes_ns[pipe_name][sec] = list(fids)
+
+    return {
+        "pipes": pipes_ns,
+        "face_counts": {
+            p: {s: len(fids) for s, fids in smap.items()}
+            for p, smap in complete_faces.items()
+        },
+        "incomplete_bodies": incomplete_bodies,
+        "created_ns": created_ns,
+        "named_selections": sorted(existing_ns) if create_ns_in_aedt else _list_named_selections(ipk),
+    }
+
+
+def inspect_and_split_bulk_ns(
+    evap_ns: str,
+    cond_ns: str,
+    adiab_ns: str | None = None,
+    ns_pattern: str = "NS_{SEC}_{PIPE}",
+    create_ns_in_aedt: bool = True,
+    project: str | None = None,
+    design: str | None = None,
+) -> dict:
+    """Attach to the active AEDT Icepak design, split bulk NS by body, and release handle."""
+    from ansys.aedt.core import Icepak
+
+    ipk = Icepak(
+        project=project,
+        design=design,
+        new_desktop=False,
+        close_on_exit=False,
+    )
+    try:
+        res = split_bulk_named_selections(
+            ipk,
+            evap_ns=evap_ns,
+            cond_ns=cond_ns,
+            adiab_ns=adiab_ns,
+            ns_pattern=ns_pattern,
+            create_ns_in_aedt=create_ns_in_aedt,
+        )
+        res["project"] = getattr(ipk, "project_name", None) or ""
+        res["design"] = getattr(ipk, "design_name", None) or ""
+        return res
+    finally:
+        ipk.release_desktop(close_projects=False, close_desktop=False)
+
+
 def inspect_active_design(project: str | None = None, design: str | None = None) -> dict:
     """Query the active AEDT Icepak design for setups and Named Selections.
 
@@ -2006,38 +2250,11 @@ def inspect_active_design(project: str | None = None, design: str | None = None)
         base_setups = [s for s in all_setups if not s.endswith(_ITER_SETUP_SUFFIX)]
         setups = base_setups if base_setups else all_setups
 
-        ns_names: set[str] = set()
-        get_ns = getattr(ipk.modeler, "get_named_selections", None)
-        if callable(get_ns):
-            try:
-                for n in get_ns() or []:
-                    if n:
-                        ns_names.add(str(n))
-            except Exception:
-                pass
-        oeditor = getattr(ipk, "oeditor", None) or getattr(ipk.modeler, "oeditor", None)
-        if oeditor is not None:
-            get_all = getattr(oeditor, "GetAllNamedSelections", None)
-            if callable(get_all):
-                try:
-                    for n in get_all() or []:
-                        if n:
-                            ns_names.add(str(n))
-                except Exception:
-                    pass
-        try:
-            for sel in getattr(ipk.modeler, "user_lists", None) or []:
-                name = getattr(sel, "name", None)
-                if name:
-                    ns_names.add(str(name))
-        except Exception:
-            pass
-
         return {
             "project": proj_name,
             "design": des_name,
             "setups": setups,
-            "named_selections": sorted(ns_names),
+            "named_selections": _list_named_selections(ipk),
         }
     finally:
         ipk.release_desktop(close_projects=False, close_desktop=False)
@@ -2080,6 +2297,8 @@ def discover_pipes_from_named_selections(
             continue
         sec = m.group("sec").lower()
         pipe_raw = m.group("pipe")
+        if pipe_raw.lower() in ("all", "bulk"):
+            continue
         pipe_key = canonical_key.setdefault(pipe_raw.lower(), pipe_raw)
         found.setdefault(pipe_key, {})[sec] = str(ns)
 
@@ -2155,7 +2374,9 @@ def run(
         save_project_on_finish = bool(cfg.get("save_project", False))
 
         mode = get_calc_mode(cfg)
-        active_pipes, disabled_pipes = normalize_pipe_configs(cfg)
+        bulk_cfg = cfg.get("bulk_named_selections")
+        has_bulk = isinstance(bulk_cfg, dict) and bool(bulk_cfg.get("evap")) and bool(bulk_cfg.get("cond"))
+        active_pipes, disabled_pipes = ({}, []) if has_bulk else normalize_pipe_configs(cfg)
 
         _log("[attach] connecting to the active Icepak design ...")
         ipk = Icepak(
@@ -2167,6 +2388,38 @@ def run(
         try:
             _log(f"[attach] connected to project={ipk.project_name!r} design={ipk.design_name!r} mode={mode!r}")
             _warn_if_stale_asol_semaphore(ipk)
+
+            if has_bulk:
+                bulk_adiab = None if mode == "empirical" else bulk_cfg.get("adiab")
+                split_res = split_bulk_named_selections(
+                    ipk,
+                    evap_ns=str(bulk_cfg["evap"]),
+                    cond_ns=str(bulk_cfg["cond"]),
+                    adiab_ns=bulk_adiab,
+                    ns_pattern=str(cfg.get("ns_pattern", "NS_{SEC}_{PIPE}")),
+                    create_ns_in_aedt=bool(bulk_cfg.get("create_ns_in_aedt", True)),
+                )
+                eff_cfg = copy.deepcopy(cfg)
+                pipes_dict = eff_cfg.setdefault("pipes", {})
+                bulk_preset = bulk_cfg.get("preset")
+                for hp_name, sec_map in split_res["pipes"].items():
+                    if hp_name in pipes_dict:
+                        pipes_dict[hp_name]["named_selections"] = dict(sec_map)
+                    else:
+                        new_entry: dict = {"enabled": True, "named_selections": dict(sec_map)}
+                        if bulk_preset:
+                            new_entry["preset"] = bulk_preset
+                        pipes_dict[hp_name] = new_entry
+                if split_res["incomplete_bodies"]:
+                    _log(
+                        f"  [warn] bulk NS skipped incomplete bodies (missing evap or cond): "
+                        f"{split_res['incomplete_bodies']}"
+                    )
+                _log(
+                    f"  [bulk-ns] split into {len(split_res['pipes'])} pipe(s): "
+                    f"{list(split_res['pipes'].keys())}"
+                )
+                active_pipes, disabled_pipes = normalize_pipe_configs(eff_cfg)
 
             # Normalize base setup name if user accidentally pointed at helper setup
             existing_setups = list(getattr(ipk, "setup_names", None) or [])
