@@ -2485,12 +2485,6 @@ class HPNetworkGUI:
         """Open a modal dialog to split bulk Evap/Cond/(Adiab) Named Selections by body."""
         if self._busy:
             return
-        if not self.aedt_ns:
-            msg = "No Named Selections loaded from AEDT. Click 'Refresh from AEDT' first."
-            self.var_status.set(msg)
-            if self.show_dialogs:
-                messagebox.showinfo("Split Bulk NS", msg, parent=self.root)
-            return
 
         colors = self.theme.dark if self.theme_name == "dark" else self.theme.light
         dlg = tk.Toplevel(self.root)
@@ -2504,12 +2498,19 @@ class HPNetworkGUI:
         frm.grid(row=0, column=0, sticky="nsew")
         frm.grid_columnconfigure(1, weight=1)
 
+        hint_text = (
+            "Select or type one bulk Named Selection for all evaporator faces and one for all\n"
+            "condenser faces. Faces are grouped automatically by their 3D pipe body."
+        )
+        if not self.aedt_ns:
+            hint_text += (
+                "\n(AEDT 2026.1 may not list unsaved Named Selections — type their exact names,\n"
+                "e.g. NS_EVAP_ALL and NS_COND_ALL, or click Refresh from AEDT first.)"
+            )
+
         ttk.Label(
             frm,
-            text=(
-                "Select one bulk Named Selection for all evaporator faces and one for all\n"
-                "condenser faces. Faces are grouped automatically by their 3D pipe body."
-            ),
+            text=hint_text,
             style="PyAEDT.Muted.TLabel",
             justify="left",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
