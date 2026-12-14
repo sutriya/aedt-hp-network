@@ -2242,21 +2242,16 @@ def _ensure_named_selection(
     face_ids: list[int],
     existing_ns: set[str] | None = None,
 ) -> None:
-    """Create (or replace if already present) a face Named Selection in AEDT."""
+    """Create (or replace if already present) a face Named Selection in AEDT.
+
+    Uses ``existing_ns`` (populated via ``_list_named_selections``) instead of
+    probing ``GetNamedSelectionIDByName`` on nonexistent names, which avoids
+    spurious ``Script macro error`` entries in the AEDT Message Manager.
+    """
     known = existing_ns if existing_ns is not None else set(_list_named_selections(ipk))
     oeditor = getattr(ipk, "oeditor", None) or getattr(getattr(ipk, "modeler", None), "oeditor", None)
 
-    exists_live = name in known
-    if not exists_live and oeditor is not None:
-        get_ns_id = getattr(oeditor, "GetNamedSelectionIDByName", None)
-        if callable(get_ns_id):
-            try:
-                if get_ns_id(name) is not None:
-                    exists_live = True
-            except Exception:
-                pass
-
-    if exists_live:
+    def _delete_existing() -> None:
         if oeditor is not None and hasattr(oeditor, "Delete"):
             try:
                 oeditor.Delete(["NAME:Selections", "Selections:=", name])
@@ -2266,7 +2261,16 @@ def _ensure_named_selection(
         if isinstance(cached_lists, list):
             ipk.modeler._user_lists = [s for s in cached_lists if getattr(s, "name", None) != name]
         known.discard(name)
-    _create_temp_face_selection(ipk, list(face_ids), name)
+
+    if name in known:
+        _delete_existing()
+
+    try:
+        _create_temp_face_selection(ipk, list(face_ids), name)
+    except Exception:
+        # Rare fallback if an unlisted selection with the same name already existed
+        _delete_existing()
+        _create_temp_face_selection(ipk, list(face_ids), name)
     known.add(name)
 
 
