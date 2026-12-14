@@ -705,36 +705,142 @@ class EmpiricalHeatPipeCurve:
 # ---------------------------------------------------------------------------
 
 
+def _coerce_face_id_list(raw) -> list[int]:
+    """Convert an AEDT/PyAEDT entity return value into a clean list of integer face IDs."""
+    if raw is None or isinstance(raw, bool):
+        return []
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in re.split(r"[\s,;]+", raw.strip("[]() ")) if t.strip()]
+        if tokens and all(re.match(r"^-?\d+$", t) for t in tokens):
+            return [int(t) for t in tokens]
+        return []
+    out: list[int] = []
+    try:
+        seq = list(raw)
+    except TypeError:
+        return []
+    for x in seq:
+        if isinstance(x, bool):
+            return []
+        if isinstance(x, int):
+            out.append(x)
+        elif isinstance(x, str) and re.match(r"^\s*-?\d+\s*$", x):
+            out.append(int(x.strip()))
+        else:
+            fid = getattr(x, "id", None)
+            if isinstance(fid, int) and not isinstance(fid, bool):
+                out.append(fid)
+            else:
+                return []
+    return out
+
+
 def resolve_named_selection_faces(ipk, ns_name) -> list[int]:
-    """Resolve a named selection (or a raw list of face ids) to face ids."""
+    """Resolve a named selection (or a raw list of face ids) to face ids.
+
+    Supports newer PyAEDT (``modeler.get_named_selection_objects``), AEDT 2026.1
+    native ``oEditor.GetEntityIDsContainedByNamedSelection`` (works even on
+    bundled v261 PyAEDT without the Python wrapper), live 3D Modeler ``Lists``
+    OO properties, ``modeler.user_lists``, and saved ``ModelSetup`` blocks.
+    """
     if isinstance(ns_name, list):
         return [int(x) for x in ns_name]
     if isinstance(ns_name, str):
         s_trim = ns_name.strip()
         if s_trim.startswith("[") and s_trim.endswith("]"):
-            inner = s_trim[1:-1].strip()
-            if inner:
-                parts = [p.strip() for p in inner.split(",")]
-                if all(re.match(r"^-?\d+$", p) for p in parts):
-                    return [int(p) for p in parts]
+            parsed = _coerce_face_id_list(s_trim)
+            if parsed:
+                return parsed
+        ns_name = s_trim
 
-    # Primary path: AEDT >= 2026.1 Named Selections
+    # 1. High-level PyAEDT >= 2026.1 wrapper (when installed PyAEDT includes PR #7832+)
     getter = getattr(ipk.modeler, "get_named_selection_objects", None)
-    if getter is not None:
+    if callable(getter):
         try:
-            objs = getter(ns_name)
-            if objs and all(isinstance(x, int) and not isinstance(x, bool) for x in objs):
-                return list(objs)
+            fids = _coerce_face_id_list(getter(ns_name))
+            if fids:
+                return fids
         except Exception:
             pass
 
-    # Fallback: AEDT < 2026.1 face Lists (or NamedSelections via user_lists)
-    for sel in getattr(ipk.modeler, "user_lists", None) or []:
-        if getattr(sel, "name", None) != ns_name:
-            continue
-        lst = sel.props.get("List") if isinstance(sel.props, dict) else None
-        if lst:
-            return [int(x) for x in lst]
+    # 2. Direct native AEDT 2026.1 oEditor API (works on bundled v261 PyAEDT too!)
+    oeditor = getattr(ipk, "oeditor", None) or getattr(getattr(ipk, "modeler", None), "oeditor", None)
+    if oeditor is not None:
+        get_ent = getattr(oeditor, "GetEntityIDsContainedByNamedSelection", None)
+        if callable(get_ent):
+            try:
+                fids = _coerce_face_id_list(get_ent(ns_name))
+                if fids:
+                    return fids
+            except Exception:
+                pass
+
+        # 3. Live 3D Modeler OO child object (only if ns_name is in a valid child type)
+        get_types = getattr(oeditor, "GetChildTypes", None)
+        get_names = getattr(oeditor, "GetChildNames", None)
+        get_obj = getattr(oeditor, "GetChildObject", None)
+        if callable(get_types) and callable(get_names) and callable(get_obj):
+            try:
+                valid_types = [
+                    str(ct) for ct in (get_types() or [])
+                    if any(k in str(ct).lower() for k in ("named", "selection", "list"))
+                ]
+                in_oo = False
+                for ct in valid_types:
+                    if ns_name in [str(n) for n in (get_names(ct) or [])]:
+                        in_oo = True
+                        break
+                if in_oo:
+                    child = get_obj(ns_name)
+                    if child is not None and hasattr(child, "GetPropNames") and hasattr(child, "GetPropValue"):
+                        pnames = [str(p) for p in (child.GetPropNames() or [])]
+                        for cand in ("List", "Selection", "Entities", "EntityList", "Faces"):
+                            if cand in pnames:
+                                fids = _coerce_face_id_list(child.GetPropValue(cand))
+                                if fids:
+                                    return fids
+            except Exception:
+                pass
+
+    # 4. Fallback: modeler.user_lists (AEDT < 2026.1 or saved .aedt lists)
+    try:
+        for sel in getattr(ipk.modeler, "user_lists", None) or []:
+            if getattr(sel, "name", None) != ns_name:
+                continue
+            lst = sel.props.get("List") if isinstance(sel.props, dict) else None
+            fids = _coerce_face_id_list(lst)
+            if fids:
+                return fids
+    except Exception:
+        pass
+
+    # 5. Fallback: saved .aedt ModelSetup geometry operations
+    try:
+        dp = getattr(ipk, "design_properties", None) or {}
+        geom_ops = dp.get("ModelSetup", {}).get("GeometryCore", {}).get("GeometryOperations", {})
+        if isinstance(geom_ops, dict):
+            for grp_key, op_key, p_key, l_key in (
+                ("GeometryEntityLists", "GeometryEntityListOperation", "GeometryEntityListParameters", "EntityList"),
+                ("NamedSelections", "NamedSelectionOperation", "NamedSelectionParameters", "Selection"),
+            ):
+                grp = geom_ops.get(grp_key)
+                if not isinstance(grp, dict):
+                    continue
+                entries = grp.get(op_key)
+                if isinstance(entries, dict):
+                    entries = [entries]
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    if (entry.get("Attributes") or {}).get("Name") == ns_name:
+                        raw_list = (entry.get(p_key) or {}).get(l_key)
+                        fids = _coerce_face_id_list(raw_list)
+                        if fids:
+                            return fids
+    except Exception:
+        pass
 
     raise ValueError(f"Could not resolve face named selection: {ns_name!r}")
 
@@ -1618,21 +1724,34 @@ def _mean_face_temp_k(ipk, faces: list[int], setup_sweep: str, label: str) -> fl
 
 
 def _create_temp_face_selection(ipk, faces: list[int], name: str) -> None:
-    """Create a temporary Named Selection (AEDT >= 2026.1) or FaceList (< 2026.1)."""
+    """Create a face Named Selection (AEDT >= 2026.1) or FaceList (< 2026.1)."""
+    face_ints = [int(x) for x in faces]
     creator_ns = getattr(ipk.modeler, "create_named_selection", None)
     if callable(creator_ns):
         try:
-            res = creator_ns(name=name, assignment=faces)
+            res = creator_ns(name=name, assignment=face_ints)
             if res:
                 return
         except Exception:
             pass
+
+    oeditor = getattr(ipk, "oeditor", None) or getattr(getattr(ipk, "modeler", None), "oeditor", None)
+    create_ns_native = getattr(oeditor, "CreateNamedSelection", None)
+    if callable(create_ns_native):
+        try:
+            params = ["NAME:NamedSelectionParameters", "Type:=", "Face", "Selection:=", face_ints]
+            attr = ["NAME:Attributes", "Name:=", str(name), "UDM ID:=", -1]
+            create_ns_native(params, attr)
+            return
+        except Exception:
+            pass
+
     creator_fl = getattr(ipk.modeler, "create_face_list", None)
     if callable(creator_fl):
-        res = creator_fl(faces, name)
+        res = creator_fl(face_ints, name)
         if res:
             return
-    raise RuntimeError("no temporary face selection API available on modeler")
+    raise RuntimeError("no face selection creation API available on modeler")
 
 
 def read_section_temps(
@@ -1996,62 +2115,61 @@ def _resolve_out_path(path_str: str, base_dir: str) -> str:
 def _list_named_selections(ipk) -> list[str]:
     """Return sorted list of all Named Selection / FaceList names in the active design.
 
-    Supports AEDT >= 2027.1 (``GetAllNamedSelections``), AEDT 2026.1 live 3D Modeler OO tree
-    (``oEditor.GetChildNames('NamedSelections')`` / ``GetChildTypes`` / ``GetChildObject``),
-    legacy ``modeler.user_lists``, and saved ``ModelSetup`` geometry operations.
+    Avoids blind AEDT gRPC probes so no spurious ``Script macro error`` lines appear in
+    the AEDT Message Manager:
+    - Uses ``get_named_selections()`` / ``GetAllNamedSelections()`` only on AEDT >= 2027.1
+      (or when AEDT version is unknown, e.g. mocks);
+    - Queries ``oEditor.GetChildTypes()`` first and calls ``oEditor.GetChildNames(ctype)``
+      strictly on valid list/named-selection child types (e.g. ``'Lists'`` on AEDT 2026.1);
+    - Falls back to ``modeler.user_lists`` and saved ``ModelSetup`` geometry operations.
     """
     ns_names: set[str] = set()
-    get_ns = getattr(ipk.modeler, "get_named_selections", None)
-    if callable(get_ns):
-        try:
-            for n in get_ns() or []:
-                if n:
-                    ns_names.add(str(n))
-        except Exception:
-            pass
+    aedt_ver = str(
+        getattr(ipk, "_aedt_version", "")
+        or getattr(getattr(ipk, "desktop_class", None), "aedt_version_id", "")
+        or ""
+    ).strip()
+    supports_get_all_ns = (not aedt_ver) or (aedt_ver >= "2027.1")
 
-    oeditor = getattr(ipk, "oeditor", None) or getattr(ipk.modeler, "oeditor", None)
-    if oeditor is not None:
-        get_all = getattr(oeditor, "GetAllNamedSelections", None)
-        if callable(get_all):
+    if supports_get_all_ns:
+        get_ns = getattr(ipk.modeler, "get_named_selections", None)
+        if callable(get_ns):
             try:
-                for n in get_all() or []:
+                for n in get_ns() or []:
                     if n:
                         ns_names.add(str(n))
             except Exception:
                 pass
 
-        # AEDT 2026.1 live 3D Modeler OO tree discovery (works before saving to disk)
-        child_types_to_try: list[str] = ["NamedSelections", "Named Selections", "Lists", "EntityLists"]
-        get_types = getattr(oeditor, "GetChildTypes", None)
-        if callable(get_types):
-            try:
-                for ctype in get_types() or []:
-                    ct_str = str(ctype)
-                    if any(k in ct_str.lower() for k in ("named", "selection", "list")) and ct_str not in child_types_to_try:
-                        child_types_to_try.append(ct_str)
-            except Exception:
-                pass
-
-        get_child_names = getattr(oeditor, "GetChildNames", None)
-        if callable(get_child_names):
-            for ctype in child_types_to_try:
+    oeditor = getattr(ipk, "oeditor", None) or getattr(getattr(ipk, "modeler", None), "oeditor", None)
+    if oeditor is not None:
+        if supports_get_all_ns:
+            get_all = getattr(oeditor, "GetAllNamedSelections", None)
+            if callable(get_all):
                 try:
-                    for n in get_child_names(ctype) or []:
+                    for n in get_all() or []:
                         if n:
                             ns_names.add(str(n))
                 except Exception:
                     pass
 
-        get_child_obj = getattr(oeditor, "GetChildObject", None)
-        if callable(get_child_obj):
-            for folder in ("NamedSelections", "Named Selections", "Lists"):
+        # Query ONLY valid child types actually advertised by oEditor.GetChildTypes()
+        get_types = getattr(oeditor, "GetChildTypes", None)
+        get_child_names = getattr(oeditor, "GetChildNames", None)
+        if callable(get_types) and callable(get_child_names):
+            try:
+                valid_types = [
+                    str(ct)
+                    for ct in (get_types() or [])
+                    if any(k in str(ct).lower() for k in ("named", "selection", "list"))
+                ]
+            except Exception:
+                valid_types = []
+            for ctype in valid_types:
                 try:
-                    sub = get_child_obj(folder)
-                    if sub is not None and hasattr(sub, "GetChildNames"):
-                        for n in sub.GetChildNames() or []:
-                            if n:
-                                ns_names.add(str(n))
+                    for n in get_child_names(ctype) or []:
+                        if n:
+                            ns_names.add(str(n))
                 except Exception:
                     pass
 
