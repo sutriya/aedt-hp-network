@@ -401,12 +401,15 @@ DEFAULT_CIRCULAR_DIMS: dict[str, Any] = {
     "r_vapor": "9.5mm",
 }
 
+# Rescaled from Thercon RDTU.067314.200-04 (D=5mm, L=300mm, sintered wick, water, horizontal):
+# Reference 60/180/60 mm (L_eff=240 mm) -> Target 150/50/100 mm (L_eff=175 mm, k_Q=240/175=1.3714)
+# Columns: [Q_W, dT_total_K (T_evap - T_cond), dT_evap_K (T_evap - T_adiab)]
 SAMPLE_EMPIRICAL_POINTS: list[list[float]] = [
-    [5.0, 0.75],
-    [15.0, 2.10],
-    [30.0, 4.20],
-    [45.0, 6.80],
-    [55.0, 16.50],
+    [13.7, 3.05, 0.82],
+    [20.6, 3.83, 1.05],
+    [27.4, 5.23, 1.51],
+    [34.3, 12.63, 5.67],
+    [41.1, 27.37, 17.49],
 ]
 
 
@@ -437,7 +440,7 @@ def _default_config() -> dict[str, Any]:
                 "dims": copy.deepcopy(DEFAULT_ROUNDED_RECT_DIMS),
                 "materials": copy.deepcopy(MATERIAL_TEMPLATES["Copper + Water (273-373 K)"]),
             },
-            "exp_sample_50w": {
+            "exp_terkon_d5_l300": {
                 "dT_vs_Q": copy.deepcopy(SAMPLE_EMPIRICAL_POINTS),
             },
         },
@@ -609,6 +612,7 @@ class HPNetworkGUI:
         # Empirical point editor inputs
         self.var_pt_q = tk.StringVar(value="")
         self.var_pt_dt = tk.StringVar(value="")
+        self.var_pt_dte = tk.StringVar(value="")
 
         # Geometry
         self.var_shape = tk.StringVar(value="rounded_rect")
@@ -940,7 +944,7 @@ class HPNetworkGUI:
         ).grid(row=0, column=1, sticky="w", padx=(0, 14))
         ttk.Radiobutton(
             mode_bar,
-            text="Empirical Curve dT(Q)  [Adiabatic OFF]",
+            text="Empirical Curve dT(Q) (Evap / [Adiab] / Cond)",
             value="empirical",
             variable=self.var_mode,
             style="PyAEDT.TRadiobutton",
@@ -1272,26 +1276,28 @@ class HPNetworkGUI:
 
         # --- Card 2B: Empirical dT(Q) Curve Editor ---
         self.grp_emp = ttk.LabelFrame(
-            right, text="Experimental Characteristic Curve dT(Q)  [Adiabatic OFF]", style="PyAEDT.TLabelframe", padding=8
+            right, text="Experimental Characteristic Curve dT(Q)  [Optional Adiabatic Split]", style="PyAEDT.TLabelframe", padding=8
         )
         self.grp_emp.grid_columnconfigure(0, weight=1)
         self.grp_emp.grid_columnconfigure(1, weight=1)
 
-        # Left sub-panel: (Q, dT, R) table
+        # Left sub-panel: (Q, dT, dT_evap, R) table
         emp_tbl = ttk.Frame(self.grp_emp, style="PyAEDT.TFrame")
         emp_tbl.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         emp_tbl.grid_rowconfigure(0, weight=1)
         emp_tbl.grid_columnconfigure(0, weight=1)
 
         self.tree_curve = ttk.Treeview(
-            emp_tbl, columns=("q", "dt", "r"), show="headings", selectmode="browse", height=6
+            emp_tbl, columns=("q", "dt", "dte", "r"), show="headings", selectmode="browse", height=6
         )
         self.tree_curve.heading("q", text="Q (W)")
-        self.tree_curve.heading("dt", text="dT (K / °C)")
-        self.tree_curve.heading("r", text="R = dT/Q (K/W)")
-        self.tree_curve.column("q", width=85, anchor="e")
-        self.tree_curve.column("dt", width=95, anchor="e")
-        self.tree_curve.column("r", width=110, anchor="e")
+        self.tree_curve.heading("dt", text="dT (K/°C)")
+        self.tree_curve.heading("dte", text="dT_e (opt)")
+        self.tree_curve.heading("r", text="R (K/W)")
+        self.tree_curve.column("q", width=70, anchor="e")
+        self.tree_curve.column("dt", width=78, anchor="e")
+        self.tree_curve.column("dte", width=78, anchor="e")
+        self.tree_curve.column("r", width=84, anchor="e")
 
         sb_curve = ttk.Scrollbar(emp_tbl, orient="vertical", command=self.tree_curve.yview)
         self.tree_curve.configure(yscrollcommand=sb_curve.set)
@@ -1304,18 +1310,23 @@ class HPNetworkGUI:
         emp_ctrl.grid(row=0, column=1, sticky="nsew")
         emp_ctrl.grid_columnconfigure(1, weight=1)
         emp_ctrl.grid_columnconfigure(3, weight=1)
+        emp_ctrl.grid_columnconfigure(5, weight=1)
 
         ttk.Label(emp_ctrl, text="Q (W):", style="PyAEDT.TLabel").grid(row=0, column=0, sticky="w", pady=2)
-        ttk.Entry(emp_ctrl, textvariable=self.var_pt_q, style="PyAEDT.TEntry", width=9).grid(
-            row=0, column=1, sticky="ew", padx=(4, 8), pady=2
+        ttk.Entry(emp_ctrl, textvariable=self.var_pt_q, style="PyAEDT.TEntry", width=7).grid(
+            row=0, column=1, sticky="ew", padx=(4, 6), pady=2
         )
-        ttk.Label(emp_ctrl, text="dT (K/°C):", style="PyAEDT.TLabel").grid(row=0, column=2, sticky="w", pady=2)
-        ttk.Entry(emp_ctrl, textvariable=self.var_pt_dt, style="PyAEDT.TEntry", width=9).grid(
-            row=0, column=3, sticky="ew", padx=(4, 0), pady=2
+        ttk.Label(emp_ctrl, text="dT (K):", style="PyAEDT.TLabel").grid(row=0, column=2, sticky="w", pady=2)
+        ttk.Entry(emp_ctrl, textvariable=self.var_pt_dt, style="PyAEDT.TEntry", width=7).grid(
+            row=0, column=3, sticky="ew", padx=(4, 6), pady=2
+        )
+        ttk.Label(emp_ctrl, text="dT_e (opt):", style="PyAEDT.TLabel").grid(row=0, column=4, sticky="w", pady=2)
+        ttk.Entry(emp_ctrl, textvariable=self.var_pt_dte, style="PyAEDT.TEntry", width=7).grid(
+            row=0, column=5, sticky="ew", padx=(4, 0), pady=2
         )
 
         pt_btns = ttk.Frame(emp_ctrl, style="PyAEDT.TFrame")
-        pt_btns.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 4))
+        pt_btns.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(6, 4))
         ttk.Button(
             pt_btns, text="+ Add / Update", style="PyAEDT.TButton", command=self.add_or_update_curve_point
         ).pack(side="left", expand=True, fill="x", padx=(0, 3))
@@ -1327,7 +1338,7 @@ class HPNetworkGUI:
         ).pack(side="left", padx=(3, 0))
 
         imp_btns = ttk.Frame(emp_ctrl, style="PyAEDT.TFrame")
-        imp_btns.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(2, 6))
+        imp_btns.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(2, 6))
         ttk.Button(
             imp_btns, text="Import CSV / TXT...", style="PyAEDT.TButton", command=self.import_curve_dialog
         ).pack(side="left", expand=True, fill="x", padx=(0, 3))
@@ -1339,7 +1350,7 @@ class HPNetworkGUI:
         ).pack(side="left", padx=(3, 0))
 
         q0_row = ttk.Frame(emp_ctrl, style="PyAEDT.TFrame")
-        q0_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(2, 4))
+        q0_row.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(2, 4))
         ttk.Label(q0_row, text="Pipe Initial Q0 (W, blank=auto):", style="PyAEDT.TLabel").pack(side="left")
         ttk.Entry(q0_row, textvariable=self.var_pipe_init_q, style="PyAEDT.TEntry", width=10).pack(
             side="left", padx=(6, 0)
@@ -1347,10 +1358,13 @@ class HPNetworkGUI:
 
         ttk.Label(
             emp_ctrl,
-            text="Anchored at (0, 0): R(Q <= Q_min) = dT_1 / Q_1.\nSupports CSV / TSV / Russian Excel (comma decimals).",
+            text=(
+                "Anchored at (0, 0). Optional dT_e = T_evap - T_adiab sets adiabatic split (blank = CAD area).\n"
+                "Supports 2- or 3-col CSV / TSV / Russian Excel (comma decimals)."
+            ),
             style="PyAEDT.Muted.TLabel",
             justify="left",
-        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(2, 0))
 
         # --- Card 3: Live Resistance Preview ---
         self.grp_prev = ttk.LabelFrame(
@@ -1597,8 +1611,8 @@ class HPNetworkGUI:
             self.frm_global_q0.grid(row=0, column=3, sticky="e")
             self.frm_ns_2d.grid_forget()
             self.frm_ns_1d.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(4, 2))
-            self.cb_ns_adiab.configure(state="disabled")
-            self.btn_split_bulk.configure(text="Split Bulk NS (Evap / Cond)...")
+            self.cb_ns_adiab.configure(state="normal")
+            self.btn_split_bulk.configure(text="Split Bulk NS (Evap / Adiab / Cond)...")
             self.grp_prev.configure(text="Live Physics Preview (Empirical dT(Q) Curve)")
         elif mode == "2d":
             self.grp_emp.grid_forget()
@@ -1777,9 +1791,16 @@ class HPNetworkGUI:
             self._update_kl_curve_info()
 
             raw_emp = eff.get("dT_vs_Q") or []
-            self._current_dt_vs_q = sorted([[float(p[0]), float(p[1])] for p in raw_emp], key=lambda x: x[0])
+            parsed_emp: list[list[float]] = []
+            for p in raw_emp:
+                if len(p) >= 3 and p[2] is not None and str(p[2]).strip() != "":
+                    parsed_emp.append([float(p[0]), float(p[1]), float(p[2])])
+                else:
+                    parsed_emp.append([float(p[0]), float(p[1])])
+            self._current_dt_vs_q = sorted(parsed_emp, key=lambda x: x[0])
             self.var_pt_q.set("")
             self.var_pt_dt.set("")
+            self.var_pt_dte.set("")
             self._refresh_curve_tree()
         finally:
             self._loading_pipe = False
@@ -1802,7 +1823,7 @@ class HPNetworkGUI:
             c = pat.format(PIPE=hp_name, pipe=hp_name.lower(), SEC="COND", sec="cond")
             if self._active_mode == "empirical":
                 self.var_ns_hint.set(
-                    f"Empirical mode: Adiabatic disabled. Blank Evap/Cond auto-resolves -> {e} / {c}"
+                    f"Empirical mode: Blank NS auto-resolves -> {e} / {a} (optional) / {c}"
                 )
             else:
                 self.var_ns_hint.set(f"Blank NS auto-resolves via pattern -> {e} / {a} (optional) / {c}")
@@ -1873,9 +1894,11 @@ class HPNetworkGUI:
     def _refresh_curve_tree(self) -> None:
         for item in self.tree_curve.get_children():
             self.tree_curve.delete(item)
-        for idx, (q, dt) in enumerate(self._current_dt_vs_q):
+        for idx, pt in enumerate(self._current_dt_vs_q):
+            q, dt = pt[0], pt[1]
+            dte_str = f"{pt[2]:.4g}" if len(pt) >= 3 and pt[2] is not None else "auto"
             r_val = dt / q if q > 0 else 0.0
-            self.tree_curve.insert("", "end", iid=str(idx), values=(f"{q:.3g}", f"{dt:.4g}", f"{r_val:.4f}"))
+            self.tree_curve.insert("", "end", iid=str(idx), values=(f"{q:.3g}", f"{dt:.4g}", dte_str, f"{r_val:.4f}"))
 
     def _on_curve_point_selected(self, _event=None) -> None:
         sel = self.tree_curve.selection()
@@ -1883,22 +1906,31 @@ class HPNetworkGUI:
             return
         try:
             idx = int(sel[0])
-            q, dt = self._current_dt_vs_q[idx]
-            self.var_pt_q.set(f"{q:g}")
-            self.var_pt_dt.set(f"{dt:g}")
+            pt = self._current_dt_vs_q[idx]
+            self.var_pt_q.set(f"{pt[0]:g}")
+            self.var_pt_dt.set(f"{pt[1]:g}")
+            self.var_pt_dte.set(f"{pt[2]:g}" if len(pt) >= 3 and pt[2] is not None else "")
         except Exception:
             pass
 
     def set_curve_points(self, points: list[list[float]], commit: bool = True) -> None:
         cleaned: list[list[float]] = []
-        for pair in points:
-            q = float(pair[0])
-            dt = float(pair[1])
+        for entry in points:
+            q = float(entry[0])
+            dt = float(entry[1])
+            dte: float | None = None
+            if len(entry) >= 3 and entry[2] is not None and str(entry[2]).strip() != "":
+                dte = float(entry[2])
             if abs(q) < 1e-12 and abs(dt) < 1e-12:
                 continue
             if q <= 0.0 or dt <= 0.0:
                 raise ValueError(f"Q and dT must be positive (got Q={q}, dT={dt}).")
-            cleaned.append([q, dt])
+            if dte is not None:
+                if dte <= 0.0 or dte >= dt:
+                    raise ValueError(f"dT_evap must satisfy 0 < dT_evap < dT (got Q={q}, dT={dt}, dT_e={dte}).")
+                cleaned.append([q, dt, dte])
+            else:
+                cleaned.append([q, dt])
         cleaned.sort(key=lambda p: p[0])
         for a, b in zip(cleaned, cleaned[1:]):
             if abs(b[0] - a[0]) < 1e-9:
@@ -1909,34 +1941,48 @@ class HPNetworkGUI:
             self._commit_current_pipe(refresh_tree=True)
         self.update_live_preview()
 
-    def add_or_update_curve_point(self, q_val: float | None = None, dt_val: float | None = None) -> bool:
+    def add_or_update_curve_point(
+        self,
+        q_val: float | None = None,
+        dt_val: float | None = None,
+        dte_val: float | None = None,
+    ) -> bool:
         try:
             q_str = str(q_val) if q_val is not None else self.var_pt_q.get().strip().replace(",", ".")
             dt_str = str(dt_val) if dt_val is not None else self.var_pt_dt.get().strip().replace(",", ".")
+            dte_str = str(dte_val) if dte_val is not None else self.var_pt_dte.get().strip().replace(",", ".")
             q = float(q_str)
             dt = float(dt_str)
             if q <= 0.0 or dt <= 0.0:
                 raise ValueError("Both Q (W) and dT (K/°C) must be strictly positive (> 0).")
+            dte: float | None = None
+            if dte_str and dte_str.lower() not in ("auto", "none", "-", "—"):
+                dte = float(dte_str)
+                if dte <= 0.0 or dte >= dt:
+                    raise ValueError(f"dT_e must satisfy 0 < dT_e < dT ({dt:g} K).")
         except Exception as exc:
             self.var_status.set(f"Invalid point: {exc}")
             if self.show_dialogs:
                 messagebox.showerror("Add / Update Point", str(exc), parent=self.root)
             return False
 
+        new_row = [q, dt, dte] if dte is not None else [q, dt]
         updated = False
         new_pts = []
-        for ex_q, ex_dt in self._current_dt_vs_q:
-            if abs(ex_q - q) < 1e-9:
-                new_pts.append([q, dt])
+        for ex in self._current_dt_vs_q:
+            if abs(ex[0] - q) < 1e-9:
+                new_pts.append(new_row)
                 updated = True
             else:
-                new_pts.append([ex_q, ex_dt])
+                new_pts.append(list(ex))
         if not updated:
-            new_pts.append([q, dt])
+            new_pts.append(new_row)
         self.set_curve_points(new_pts, commit=True)
         self.var_pt_q.set("")
         self.var_pt_dt.set("")
-        self.var_status.set(f"{'Updated' if updated else 'Added'} point ({q:g} W, {dt:g} K).")
+        self.var_pt_dte.set("")
+        dte_note = f", dT_e={dte:g} K" if dte is not None else ""
+        self.var_status.set(f"{'Updated' if updated else 'Added'} point ({q:g} W, {dt:g} K{dte_note}).")
         return True
 
     def delete_selected_curve_point(self) -> None:
@@ -1964,7 +2010,9 @@ class HPNetworkGUI:
 
     def load_sample_curve(self) -> None:
         self.set_curve_points(copy.deepcopy(SAMPLE_EMPIRICAL_POINTS), commit=True)
-        self.var_status.set(f"Loaded sample dT(Q) curve ({len(SAMPLE_EMPIRICAL_POINTS)} pts).")
+        self.var_status.set(
+            f"Loaded Thercon D=5mm L=300mm (150/50/100 mm) dT(Q) curve ({len(SAMPLE_EMPIRICAL_POINTS)} pts)."
+        )
 
     def import_curve_file(self, path: str) -> int:
         raw_bytes = open(path, "rb").read()
@@ -2261,7 +2309,7 @@ class HPNetworkGUI:
         if self._active_mode == "empirical":
             if not self._current_dt_vs_q:
                 self.var_preview_text.set(
-                    f"Pipe: {self._selected_pipe}   Mode: empirical (adiabatic OFF)\n"
+                    f"Pipe: {self._selected_pipe}   Mode: empirical (Evap / [Adiab] / Cond)\n"
                     "No dT(Q) points configured yet. Add points, click 'Sample Curve', 'Paste (Excel)', or 'Import CSV'."
                 )
                 return
@@ -2289,15 +2337,27 @@ class HPNetworkGUI:
                     f"Q={q:.1f}W -> dT={curve.delta_t(q):.2f}K, R={_fmt_sci(curve.r_total(q))} K/W"
                     for q in samples
                 )
+                if s["has_evap_split"]:
+                    ef = s["evap_fraction"]
+                    split_line = (
+                        f"Adiabatic split at Q0: dT_evap = {s['dT_evap_eval']:.2f} K ({ef * 100:.0f}%), "
+                        f"dT_cond = {s['dT_cond_eval']:.2f} K ({(1.0 - ef) * 100:.0f}%)   |   "
+                        "Optional Adiab NS connects to Core (T_adiab ≈ T_core)."
+                    )
+                else:
+                    split_line = (
+                        "Note: R_evap / R_cond split automatically by CAD areas; "
+                        "optional Adiab NS connects to Core (T_adiab ≈ T_core)."
+                    )
                 lines = [
-                    f"Pipe: {self._selected_pipe}   Mode: empirical (Evap <-> Core <-> Cond, adiabatic OFF)   "
+                    f"Pipe: {self._selected_pipe}   Mode: empirical (Evap <-> Core <-> Cond + opt. Adiab)   "
                     f"Points: {s['n_points']}{mono_note}",
                     f"Power range: Q = {s['Q_min']:.2f} .. {s['Q_max']:.2f} W   |   "
                     f"R_tot range: {_fmt_sci(s['R_min'])} .. {_fmt_sci(s['R_max'])} K/W",
                     f"Initial Q0 = {s['Q_eval']:.2f} W   ->   dT(Q0) = {s['dT_eval']:.3f} K   |   "
                     f"R_tot(Q0) = {_fmt_sci(s['R_tot'])} K/W",
                     f"Curve check: {sample_str}",
-                    "Note: R_evap and R_cond are split automatically by CAD section areas (R_evap + R_cond = R_tot).",
+                    split_line,
                 ]
                 self.var_preview_text.set("\n".join(lines))
             except Exception as exc:
@@ -2653,7 +2713,7 @@ class HPNetworkGUI:
             var_evap = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "evap"))
             var_cond = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "cond"))
             var_adiab = tk.StringVar(
-                value="" if self._active_mode == "empirical" else self._guess_bulk_ns(self.aedt_ns, "adiab")
+                value=self._guess_bulk_ns(self.aedt_ns, "adiab")
             )
 
             ttk.Label(frm, text="Bulk Evaporator NS:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=4)
@@ -2675,7 +2735,7 @@ class HPNetworkGUI:
                 values=[""] + self.aedt_ns,
                 style="PyAEDT.TCombobox",
                 width=34,
-                state="disabled" if self._active_mode == "empirical" else "normal",
+                state="normal",
             )
             cb_adiab.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
             row_preset = 4
@@ -2735,7 +2795,7 @@ class HPNetworkGUI:
             else:
                 ev = var_evap.get().strip()
                 co = var_cond.get().strip()
-                ad = "" if self._active_mode == "empirical" else var_adiab.get().strip()
+                ad = var_adiab.get().strip()
                 if not ev or not co:
                     if self.show_dialogs:
                         messagebox.showerror(
@@ -2803,7 +2863,7 @@ class HPNetworkGUI:
         proj = self.var_project.get().strip() or None
         des = self.var_design.get().strip() or None
         pattern = self.var_ns_pattern.get().strip() or "NS_{SEC}_{PIPE}"
-        eff_adiab = None if self._active_mode == "empirical" else (adiab_ns or None)
+        eff_adiab = adiab_ns or None
 
         self._set_busy(True, f"Splitting bulk NS ({evap_ns}, {cond_ns}) by 3D pipe body...")
 

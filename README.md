@@ -95,14 +95,15 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 
 ### 4. Эмпирический режим (`"mode": "empirical"`) и итоговое эффективное сопротивление
 
-В эмпирическом режиме строится 2-секционная звезда `Evap ↔ Core ↔ Cond` (адиабатический участок отключён, $Q_{\text{adiab}} = 0$). Входные данные — таблица экспериментальных точек $(Q_k, \Delta T_k)$, $k = 1 \dots n$, где $\Delta T_{\text{exp}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{cond}}$.
+В эмпирическом режиме строится звезда `Evap ↔ Core ↔ Cond` с опциональным подключением адиабатического участка `Adiab ↔ Core`. Входные данные — таблица экспериментальных точек $(Q_k, \Delta T_k)$ либо $(Q_k, \Delta T_k, \Delta T_{\text{evap}, k})$, $k = 1 \dots n$, где $\Delta T_{\text{exp}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{cond}}$, а опциональная третья колонка $\Delta T_{\text{evap}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{adiab}}$ задаёт явное деление перепада между испарителем и конденсатором (определяя температуру транспортной/адиабатической зоны $T_{\text{core}}$).
 
 | Величина / звено | Обозначение | Формула | Комментарий |
 |---|---|---|---|
 | Полное сопротивление по кривой $\Delta T_{\text{exp}}(Q)$ | $R_{\text{tot}}(Q)$ | При $\lvert Q \rvert \le Q_1$: $\dfrac{\Delta T_1}{Q_1}$<br>При $Q_1 < \lvert Q \rvert \le Q_{\max}$: $\dfrac{\Delta T_{\text{lin}}(\lvert Q \rvert)}{\lvert Q \rvert}$<br>При $\lvert Q \rvert > Q_{\max}$: $\dfrac{\Delta T_{\max} + s_{\text{last}}(\lvert Q \rvert - Q_{\max})}{\lvert Q \rvert}$ | Привязка к $(0, 0)$; наклон зоны осушения $s_{\text{last}} = \max\!\left(\dfrac{\Delta T_{\max} - \Delta T_{n-1}}{Q_{\max} - Q_{n-1}},\; \dfrac{\Delta T_{\max}}{Q_{\max}}\right)$; ограничено снизу $10^{-7}\text{ К/Вт}$ |
-| Сопротивления секций `Evap` и `Cond` | $R_{\text{evap}},\; R_{\text{cond}}$ | $R_{\text{evap}} = \dfrac{A_{\text{cond}}}{A_{\text{evap}} + A_{\text{cond}}}\, R_{\text{tot}}, \quad R_{\text{cond}} = \dfrac{A_{\text{evap}}}{A_{\text{evap}} + A_{\text{cond}}}\, R_{\text{tot}}$ | Деление обратно пропорционально площадям CAD-секций; гарантирует $R_{\text{evap}} + R_{\text{cond}} = R_{\text{tot}}$ |
-| Звенья граней к узлу `Core` (`<HP>_R_Face<i>_CoreEvap`, `CoreCond`) | $R_{\text{Face}_i \to \text{Core}}$ | $R_{\text{sec}} \cdot \dfrac{A_{\text{sec}}}{A_i}, \quad \text{sec} \in \{\text{evap}, \text{cond}\}$ | Параллельное распределение по площадям граней секции |
-| Целевое сопротивление следующей итерации | $R_{\text{raw}}$ | При 2 точках CFD с $R_{\text{ext}} = -\dfrac{\Delta(\Delta T)}{\Delta Q} > 0$: пересечение $\Delta T_{\text{exp}}(Q) = \Delta T_{\text{open}} - R_{\text{ext}} Q$<br>Иначе: $\sqrt{R_{\text{tot}}(\lvert Q \rvert) \cdot \dfrac{\lvert \Delta T \rvert}{Q_{\text{exp}}(\lvert \Delta T \rvert)}}$ | Стабилизация против автоколебаний на крутом участке осушения (dryout) |
+| Сопротивления секций `Evap` и `Cond` | $R_{\text{evap}},\; R_{\text{cond}}$ | При 3 колонках: $R_{\text{evap}} = \alpha_e R_{\text{tot}},\; R_{\text{cond}} = (1-\alpha_e) R_{\text{tot}}$, где $\alpha_e = \dfrac{\Delta T_{\text{evap}}(Q)}{\Delta T_{\text{exp}}(Q)}$<br>При 2 колонках: $R_{\text{evap}} = \dfrac{A_{\text{cond}}}{A_{\text{evap}} + A_{\text{cond}}}\, R_{\text{tot}}, \; R_{\text{cond}} = \dfrac{A_{\text{evap}}}{A_{\text{evap}} + A_{\text{cond}}}\, R_{\text{tot}}$ | Гарантирует $R_{\text{evap}} + R_{\text{cond}} = R_{\text{tot}}$ |
+| Сопротивление адиабатической секции (опционально) | $R_{\text{adiab}}$ | $R_{\text{adiab}} = \dfrac{r''_{\text{eff}}}{A_{\text{adiab}}}$, где $r''_{\text{eff}} = R_{\text{tot}} \dfrac{A_{\text{evap}} A_{\text{cond}}}{A_{\text{evap}} + A_{\text{cond}}}$ | Создаётся при наличии граней `Adiab`; при $Q_{\text{adiab}} = 0$ даёт $T_{\text{adiab}} = T_{\text{core}}$, при теплообмене со средой сохраняет баланс $Q_{\text{evap}} + Q_{\text{adiab}} = Q_{\text{cond}}$ |
+| Звенья граней к узлу `Core` (`CoreEvap`, `CoreAdiab`, `CoreCond`) | $R_{\text{Face}_i \to \text{Core}}$ | $R_{\text{sec}} \cdot \dfrac{A_{\text{sec}}}{A_i}, \quad \text{sec} \in \{\text{evap}, \text{adiab}, \text{cond}\}$ | Параллельное распределение по площадям граней секции |
+| Целевое сопротивление следующей итерации | $R_{\text{raw}}$ | При 2 точках CFD с $R_{\text{ext}} = -\dfrac{\Delta(\Delta T)}{\Delta Q} > 0$: пересечение $\Delta T_{\text{exp}}(Q) = \Delta T_{\text{open}} - R_{\text{ext}} Q$<br>Иначе: $\sqrt{R_{\text{tot}}(\lvert Q \rvert) \cdot \dfrac{\lvert \Delta T \rvert}{Q_{\text{exp}}(\lvert \Delta T \rvert)}}$ | Стабилизация против автоколебаний на крутом участке осушения (dryout); вычисляется по $Q_{\text{pipe}} = (T_{\text{evap}} - T_{\text{cond}})/R_{\text{tot}}$ |
 | Логарифмическая релаксация сопротивления | $R_{\text{next}}$ | $R_{\text{cur}}^{1 - \omega} \cdot R_{\text{raw}}^{\omega}$ | $\omega = \text{convergence.relaxation} \in (0, 1]$ |
 | Итоговое эффективное сопротивление ТТ (оба режима, `pipes_summary.csv`) | $R_{\text{eff}}$ | $\dfrac{\bar{T}_{\text{evap}} - \bar{T}_{\text{cond}}}{Q_{\text{evap}}}$ | Вычисляется по результатам финальной итерации при $\lvert Q_{\text{evap}} \rvert > 10^{-9}\text{ Вт}$ |
 
@@ -208,23 +209,30 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 
 ## Эмпирический режим кривой $\Delta T(Q)$ (`"mode": "empirical"`)
 
-Если для реальных тепловых труб известна экспериментальная зависимость перепада температур на поверхности $\Delta T_{\text{surf}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{cond}}$, задайте глобальный режим `"mode": "empirical"` (единый режим применяется ко всем трубам в запуске). Все аналитические расчёты по геометрии/материалам и адиабатическая секция при этом отключаются, чтобы исключить двойной учёт сопротивлений:
+Если для реальных тепловых труб известна экспериментальная зависимость перепада температур на поверхности $\Delta T_{\text{surf}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{cond}}$ (и при наличии — отдельный перепад на испарителе $\Delta T_{\text{evap}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{adiab}}$), задайте глобальный режим `"mode": "empirical"`:
 
-- **2-секционная топология «звезда» (`Evap ↔ Core ↔ Cond`)**: разрешаются только `Evap` и `Cond` (`Adiab` отключена, `Q_adiab = 0`). Полное сопротивление $R_{\text{tot}}(Q) = \Delta T_{\text{exp}}(Q)/Q$ распределяется обратно пропорционально площадям CAD-секций и параллельно по граням.
+- **Звезда `Evap ↔ Core ↔ Cond` с опциональной секцией `Adiab`**: `Evap` и `Cond` обязательны, а `Adiab` опциональна (если задана или найдена по `ns_pattern`, грани `Adiab` подключаются к `Core` через $R_{\text{adiab}} = r''_{\text{eff}}/A_{\text{adiab}}$, получая температуру транспортной зоны $T_{\text{adiab}} \approx T_{\text{core}}$ и участвуя в теплообмене со средой с сохранением баланса $Q_{\text{evap}} + Q_{\text{adiab}} = Q_{\text{cond}}$).
+- **2- или 3-колоночная таблица**: `[Q_W, dT_K]` делит $R_{\text{tot}}$ обратно пропорционально площадям CAD-секций; `[Q_W, dT_K, dT_evap_K]` дополнительно задаёт точное распределение $R_{\text{evap}} / R_{\text{cond}}$ (и тем самым точную температуру адиабатического участка даже в зоне осушения).
 - **Привязка к нулю и контроль осушения (dryout)**: кривая привязана к $(0, 0)$, благодаря чему $R(Q \le Q_1) = \Delta T_1 / Q_1$ остаётся конечным при $Q \to 0$. Выше $Q_{\max}$ кривая экстраполируется с неубывающим наклоном и выставляет флаг `over_qmax = True` (`⚠ Q > Q_max (dryout)`) в логе, CSV и GUI.
 - **Стабилизация итераций**: используется пересечение нагрузочной линии CFD с кривой $\Delta T(Q)$ (при наличии 2 точек) либо среднее геометрическое оценок по $Q$ и по $\Delta T$ в сочетании с логарифмической релаксацией `relaxation` (см. [таблицу формул](#4-эмпирический-режим-mode-empirical-и-итоговое-эффективное-сопротивление)).
-- **Форматы ввода и импорта**: задайте `"dT_vs_Q": [[Q_W, dT_K], ...]` в JSON-пресетах/трубах, редактируйте точки напрямую в GUI или используйте **Import CSV / TXT** и **Paste (Excel)** (поддерживаются разделители `,`, `;`, табуляция и запятая в качестве десятичного разделителя из русской локали Excel).
+- **Форматы ввода и импорта**: задайте `"dT_vs_Q": [[Q_W, dT_K], ...]` или `[[Q_W, dT_K, dT_evap_K], ...]` в JSON-пресетах/трубах, редактируйте точки напрямую в GUI или используйте **Import CSV / TXT** и **Paste (Excel)** (поддерживаются разделители `,`, `;`, табуляция и запятая в качестве десятичного разделителя из русской локали Excel).
 
 ```json
 "mode": "empirical",
 "initial_power": 25.0,
 "presets": {
-  "exp_sample_50w": {
-    "dT_vs_Q": [[5.0, 0.75], [15.0, 2.10], [30.0, 4.20], [45.0, 6.80], [55.0, 16.50]]
+  "exp_terkon_d5_l300": {
+    "dT_vs_Q": [
+      [13.7, 3.05, 0.82],
+      [20.6, 3.83, 1.05],
+      [27.4, 5.23, 1.51],
+      [34.3, 12.63, 5.67],
+      [41.1, 27.37, 17.49]
+    ]
   }
 },
 "pipes": {
-  "HP1": { "preset": "exp_sample_50w", "enabled": true }
+  "HP1": { "preset": "exp_terkon_d5_l300", "enabled": true }
 }
 ```
 
@@ -243,10 +251,10 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 
 - **Верхняя панель**: отображает активный проект/дизайн AEDT, кнопки **Refresh from AEDT** (загрузка сетапов и Named Selections без подвисания UI), **Load JSON** / **Save JSON** (`hp_config.json`) и переключатель темы (Light/Dark).
 - **Вкладка 1 — `Pipes & Geometry`**:
-  - Выбор глобального **Calculation Mode** (`Analytical 1D (Evap / Adiab / Cond)`, `2D Face-Based (Single Vapor Node)` или `Empirical Curve dT(Q) [Adiabatic OFF]`) для всех труб расчёта.
+  - Выбор глобального **Calculation Mode** (`Analytical 1D (Evap / Adiab / Cond)`, `2D Face-Based (Single Vapor Node)` или `Empirical Curve dT(Q) (Evap / [Adiab] / Cond)`) для всех труб расчёта.
   - Управление списком труб (`+ Add`, `Clone`, `Delete`, `Enable / Disable`), кнопка **Auto-detect NS** для автопоиска труб по индивидуальным Named Selections, а также **Split Bulk NS...** для автоматической разбивки общих выборок по 3D-телам труб (2–3 выборки в 1D/Empirical или **одна** выборка `Active Faces` в 2D).
   - В режимах **Analytical 1D** и **2D Face-Based**: переключение сечения (**Rounded Rect (CFD Box)** / **Circular**), управление переиспользуемыми **Presets**, встроенные шаблоны материалов (Copper+Water, Aluminum+Ammonia, SS316+Sodium) и выбор Named Selections из выпадающих списков AEDT (в 2D поля осевых длин и ширины/высоты автоматически блокируются, оставляя только толщины и материалы).
-  - В режиме **Empirical**: редактирование таблицы `(Q [W], dT [K/°C])`, **Import CSV / TXT**, **Paste (Excel)** из буфера обмена и сохранение кривых в пресеты.
+  - В режиме **Empirical**: редактирование таблицы `(Q [W], dT [K/°C], dT_e [опц.])`, **Import CSV / TXT**, **Paste (Excel)**, **Sample Curve** (отмасштабированная Теркон D=5 мм L=300 мм для 150/50/100 мм) и сохранение кривых в пресеты.
   - **Live Physics Preview** пересчитывает сопротивления (или диапазон `R_tot(Q)` и рабочую точку `Q0`) в реальном времени при редактировании.
 - **Вкладка 2 — `Solver & Output`**: выбор сетапа Icepak, опциональное указание проекта/дизайна, глобальная начальная температура, `ns_pattern`, параметры сопряжённой сходимости (`n_max_iter`, `dT_tol`, `dQ_tol`, `relaxation`, `rebuild_dT_min`), флажки ускорения (**Preserve mesh & continue from previous solution**, **Frozen flow after iteration 1**) и пути сохранения CSV.
 - **Вкладка 3 — `Run & Results`**: сводка `ΣQ` по ансамблю, таблица результатов по каждой трубе (с подсветкой обратного теплового потока и осушения) и живой журнал выполнения из фонового потока для режимов **Build Only**, **Solve Only** (запуск на уже существующих сетях без перестроения перед 1-й итерацией) и **Build & Solve (Iterate)**.
