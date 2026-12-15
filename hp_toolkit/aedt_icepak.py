@@ -359,20 +359,41 @@ def warn_if_stale_asol_semaphore(ipk) -> None:
         pass
 
 
+def _get_existing_design_child(ipk, folder: str):
+    """Return OO child object ``folder`` on ``ipk.odesign`` only if it actually exists.
+
+    Avoids blind ``GetChildObject`` probes on nonexistent folders (e.g. ``'Boundaries'``
+    in Icepak, which only has ``'Thermal'``), keeping the AEDT Message Manager free of
+    ``Script macro error`` entries.
+    """
+    odesign = getattr(ipk, "odesign", None)
+    get_oo_obj = getattr(ipk, "get_oo_object", None)
+    get_oo_nm = getattr(ipk, "get_oo_name", None)
+    if not (callable(get_oo_obj) and callable(get_oo_nm) and odesign is not None):
+        return None
+    try:
+        children = list(get_oo_nm(odesign) or [])
+        if folder not in children:
+            return None
+        return get_oo_obj(odesign, folder)
+    except Exception:
+        return None
+
+
 def boundary_exists(ipk, name: str) -> bool:
     """Return True if a boundary named ``name`` exists in the active design."""
     if not name:
         return False
-    odesign = getattr(ipk, "odesign", None)
     oboundary = getattr(ipk, "oboundary", None)
-    get_oo_obj = getattr(ipk, "get_oo_object", None)
     get_oo_nm = getattr(ipk, "get_oo_name", None)
 
-    if callable(get_oo_obj) and callable(get_oo_nm) and odesign is not None:
+    if callable(get_oo_nm):
         for folder in ("Thermal", "Boundaries"):
+            folder_obj = _get_existing_design_child(ipk, folder)
+            if folder_obj is None:
+                continue
             try:
-                folder_obj = get_oo_obj(odesign, folder)
-                if folder_obj is not None and name in (get_oo_nm(folder_obj) or []):
+                if name in (get_oo_nm(folder_obj) or []):
                     return True
             except Exception:
                 pass
@@ -518,13 +539,11 @@ def prepare_continuation_setup(
             except Exception:
                 pass
 
-        odesign = getattr(ipk, "odesign", None)
-        get_oo_obj = getattr(ipk, "get_oo_object", None)
         get_oo_props = getattr(ipk, "get_oo_properties", None)
         get_oo_val = getattr(ipk, "get_oo_property_value", None)
-        if callable(get_oo_obj) and callable(get_oo_props) and callable(get_oo_val) and odesign is not None:
+        if callable(get_oo_props) and callable(get_oo_val):
             try:
-                an_oo = get_oo_obj(odesign, "Analysis")
+                an_oo = _get_existing_design_child(ipk, "Analysis")
                 if an_oo is not None:
                     oo_prop_names = list(get_oo_props(an_oo, base_setup_name) or [])
                     for pname in oo_prop_names:

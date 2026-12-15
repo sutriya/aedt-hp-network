@@ -14,6 +14,7 @@ import unittest
 
 import hp_network as hp_solver
 from hp_toolkit.aedt_cad import split_bulk_2d_named_selections, split_bulk_named_selections
+from hp_toolkit.aedt_icepak import boundary_exists
 from hp_toolkit.config import (
     discover_pipes_from_named_selections,
     get_calc_mode,
@@ -293,6 +294,31 @@ class TestConfigAndBulkSplit(unittest.TestCase):
         self.assertEqual(list(res_1d["pipes"].keys()), ["HP1", "HP2"])
         res_2d = split_bulk_2d_named_selections(ipk, "NS_HP_ALL")
         self.assertEqual(list(res_2d["pipes"].keys()), ["HP1", "HP2"])
+
+    def test_boundary_exists_does_not_probe_missing_oo_folders(self) -> None:
+        probed: list[str] = []
+
+        class _StrictIcepak:
+            odesign = object()
+            _thermal = object()
+
+            def get_oo_name(self, obj):
+                if obj is self.odesign:
+                    return ["3DModeler", "Thermal", "Analysis"]
+                if obj is self._thermal:
+                    return ["HP_EXISTING"]
+                return []
+
+            def get_oo_object(self, obj, name):
+                probed.append(name)
+                if obj is self.odesign and name == "Thermal":
+                    return self._thermal
+                raise RuntimeError(f"{name} is not a child name of test.")
+
+        strict_ipk = _StrictIcepak()
+        self.assertFalse(boundary_exists(strict_ipk, "HP_NEW"))
+        self.assertTrue(boundary_exists(strict_ipk, "HP_EXISTING"))
+        self.assertNotIn("Boundaries", probed)
 
 
 class TestCoupledRunner(unittest.TestCase):
