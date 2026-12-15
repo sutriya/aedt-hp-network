@@ -11,21 +11,22 @@
 1. **Подключается к активному окну AEDT Icepak** (`new_desktop=False`, `close_on_exit=False`) и при завершении освобождает только gRPC-соединение, не закрывая проекты и окно AEDT.
 2. **Разворачивает конфигурацию**: объединяет `defaults`, `presets`, индивидуальные переопределения труб и шаблон `ns_pattern` (например, `NS_{SEC}_{PIPE}` → `NS_EVAP_HP1`, `NS_ADIAB_HP1`, `NS_COND_HP1`). Для отключённых труб (`"enabled": false`) существующее ГУ `Network` удаляется из проекта, чтобы не влиять на CFD-расчёт.
 3. **Проверяет CAD-грани по всем активным трубам**: переводит площади из `model_units^2` в СИ (`м²`) и блокирует пересечение граней как внутри одной трубы (`evap` и `cond`), так и между разными трубами (`HP1` и `HP2`).
-4. **Создаёт по одному граничному условию `Network` на трубу** (для полых тел с `solve_inside = False`). В аналитическом режиме используется **3-секционная, 3-слойная** топология (`Evap` / `Adiab` / `Cond`, `Wall` / `Wick` / `Vapor`):
+4. **Создаёт по одному граничному условию `Network` на трубу** (для полых тел с `solve_inside = False`). В аналитическом режиме используется **3-секционная** (или 2-секционная) топология с **единым безмассовым узлом пара** (`Vapor`) и опциональной осевой теплопроводностью корпуса/фитиля:
 
    ```text
    грани секции --R_wall/2 (по площади)--> Wall<sec>
                 --(R_wall/2 + R_wick/2)--> Wick<sec>
-                --R_wick/2---------------> Vapor<sec>
-   осевые (стенка): WallEvap  <-R_wall_ax-> WallAdiab  <-R_wall_ax-> WallCond
-   осевые (фитиль): WickEvap  <-R_wick_ax-> WickAdiab  <-R_wick_ax-> WickCond
-   осевые (пар):    VaporEvap <--1e-6-----> VaporAdiab <--1e-6-----> VaporCond
+                --R_wick/2---------------> Vapor (единый безмассовый узел)
+   осевые (опционально, include_axial_adiabatic = true):
+     стенка: WallEvap <-R_wall_ax-> [WallAdiab <-R_wall_ax->] WallCond
+     фитиль: WickEvap <-R_wick_ax-> [WickAdiab <-R_wick_ax->] WickCond
    ```
 
    - все узлы связаны (требование Icepak — без «висячих» узлов);
+   - единый узел `<HP>_Vapor` заменяет фиктивные звенья `1e-6 К/Вт` между секциями, а при отключённой осевой проводимости (`include_axial_adiabatic: false`, поддерживается также алиас `include_axial`) звенья `R_Wall_*` и `R_Wick_*` вообще не создаются (вместо заглушек `1e12 К/Вт`), улучшая обусловленность матрицы;
    - грани испарителя, адиабатической зоны и конденсатора остаются **плавающими** — тепло подводится и отводится через CFD-сетку на этих гранях;
    - детерминированные имена звеньев (`<HP>_R_Face<id>_Wall<sec>`, `<HP>_R_Wall_Wick_<sec>` и т. д.) и явная передача `props={"Nodes": {}, "Links": {}}` защищают от подгрузки устаревших связей из ранее сохранённых `.aedt`-файлов;
-   - при `L_adiab == 0` сеть автоматически переходит к 2-секционной схеме (`Evap` / `Cond`).
+   - при `L_adiab == 0` (либо при `include_axial_adiabatic: false` без CAD-граней на `Adiab`) сеть автоматически переходит к 2-секционной схеме (`Evap` / `Cond`).
 
 5. **Рассчитывает все термические сопротивления** по реальной геометрии сечения (скруглённый прямоугольник / плоская ТТ или круглый цилиндр) либо по экспериментальной характеристике $\Delta T(Q)$ — подробные расчётные соотношения сведены в разделе [Формулы расчёта термических сопротивлений](#формулы-расчёта-термических-сопротивлений).
 6. **Выполняет сопряжённый итерационный расчёт ансамбля труб**:
@@ -76,10 +77,9 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 | Полное радиальное сопротивление секции $s$ (справочное) | $R_s$ | $R_{\text{wall}, s} + R_{\text{wick}, s}$ | Выводится в `pipes_summary.csv` как `R_evap_KW`, `R_cond_KW` |
 | Коэффициент охвата периметра секции $s$ | $\varphi_{\text{cov}}$ | $\min\!\left(1,\; \dfrac{A_{\text{NS}, s}}{P_{\text{CAD}} L_s}\right)$ | При $\varphi_{\text{cov}} \ge 0.98$ принимается $\varphi_{\text{cov}} = 1,\; \psi_{\text{spread}} = 1$ |
 | Коэффициент окружного растекания тепла по стенке (модель ребра) | $\psi_{\text{spread}}$ | $\varphi_{\text{cov}} + (1 - \varphi_{\text{cov}})\,\eta_{\text{fin}}$, где $\eta_{\text{fin}} = \dfrac{\tanh(m l_{\text{fin}})}{m l_{\text{fin}}}$, $m = \sqrt{\dfrac{k_{\text{eff}} / t_{\text{wick}}}{k_w \cdot t_{\text{wall}}}}$, $l_{\text{fin}} = \dfrac{1 - \varphi_{\text{cov}}}{2}\, P_{\text{real}}$ | Активен при $\varphi_{\text{cov}} < 0.98$ (односторонний/частичный нагрев или охлаждение периметра) |
-| Осевое сопротивление стенки (3 секции, $L_{\text{adiab}} > 0$) | $R_{\text{wall,ax}}^{(E\text{-}A)},\; R_{\text{wall,ax}}^{(A\text{-}C)}$ | $\dfrac{L_{\text{evap}} + L_{\text{adiab}}}{2\, k_w A_{\text{wall}}}, \quad \dfrac{L_{\text{adiab}} + L_{\text{cond}}}{2\, k_w A_{\text{wall}}}$ | При `include_axial_adiabatic = false` заменяется на $10^{12}\text{ К/Вт}$ |
-| Осевое сопротивление стенки (2 секции, $L_{\text{adiab}} = 0$) | $R_{\text{wall,ax}}^{(E\text{-}C)}$ | $\dfrac{L_{\text{evap}} + L_{\text{cond}}}{2\, k_w A_{\text{wall}}}$ | Сумма двух полудлин при отсутствии адиабатической секции |
-| Осевое сопротивление фитиля (3 секции / 2 секции) | $R_{\text{wick,ax}}$ | $\dfrac{L_{s_1} + L_{s_2}}{2\, k_{\text{eff}} A_{\text{wick}}}$ | Аналогично стенке; при `include_axial_adiabatic = false` равно $10^{12}\text{ К/Вт}$ |
-| Осевое сопротивление парового канала | $R_{\text{vapor,ax}}$ | $10^{-6}\text{ К/Вт}$ | Квазиизотермический перенос пара между секциями |
+| Осевое сопротивление стенки (3 секции, $L_{\text{adiab}} > 0$) | $R_{\text{wall,ax}}^{(E\text{-}A)},\; R_{\text{wall,ax}}^{(A\text{-}C)}$ | $\dfrac{L_{\text{evap}} + L_{\text{adiab}}}{2\, k_w A_{\text{wall}}}, \quad \dfrac{L_{\text{adiab}} + L_{\text{cond}}}{2\, k_w A_{\text{wall}}}$ | Опционально: при `include_axial_adiabatic = false` звенья не создаются |
+| Осевое сопротивление стенки (2 секции, $L_{\text{adiab}} = 0$) | $R_{\text{wall,ax}}^{(E\text{-}C)}$ | $\dfrac{L_{\text{evap}} + L_{\text{cond}}}{2\, k_w A_{\text{wall}}}$ | Сумма двух полудлин при отсутствии адиабатической секции (если осевая проводимость включена) |
+| Осевое сопротивление фитиля (3 секции / 2 секции) | $R_{\text{wick,ax}}$ | $\dfrac{L_{s_1} + L_{s_2}}{2\, k_{\text{eff}} A_{\text{wick}}}$ | Аналогично стенке; при `include_axial_adiabatic = false` звенья не создаются |
 
 ### 3. Сопротивления звеньев (Links) в Network BC Icepak (аналитический режим)
 
@@ -89,10 +89,9 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 |---|---|---|---|
 | `<HP>_R_Face<i>_Wall<s>` | `Face_f<i>` ↔ `Wall<s>` | $R_{\text{face}\to\text{wall,eq}} \cdot \dfrac{A_{\text{NS}, s}}{A_i}$, где $R_{\text{face}\to\text{wall,eq}} = \dfrac{R_{\text{wall}, s}}{2\,\varphi_{\text{cov}}}$ | Внешняя половина стенки, распараллеленная по площадям граней $A_i$ (эквивалент всех граней равен $R_{\text{face}\to\text{wall,eq}}$) |
 | `<HP>_R_Wall_Wick_<s>` | `Wall<s>` ↔ `Wick<s>` | $\dfrac{0.5\, R_{\text{wall}, s} + 0.5\, R_{\text{wick}, s}}{\psi_{\text{spread}}}$ | Внутренняя половина стенки + внешняя половина фитиля с учётом растекания по стенке |
-| `<HP>_R_Wick_Vapor_<s>` | `Wick<s>` ↔ `Vapor<s>` | $\dfrac{0.5\, R_{\text{wick}, s}}{\psi_{\text{spread}}}$ | Внутренняя половина фитиля до парового канала |
-| `<HP>_R_Wall_<s1>_<s2>` | `Wall<s1>` ↔ `Wall<s2>` | $R_{\text{wall,ax}}^{(s_1\text{-}s_2)}$ (или $10^{12}\text{ К/Вт}$) | Осевая теплопроводность корпуса между соседними секциями |
-| `<HP>_R_Wick_<s1>_<s2>` | `Wick<s1>` ↔ `Wick<s2>` | $R_{\text{wick,ax}}^{(s_1\text{-}s_2)}$ (или $10^{12}\text{ К/Вт}$) | Осевая теплопроводность фитиля между соседними секциями |
-| `<HP>_R_Vapor_<s1>_<s2>` | `Vapor<s1>` ↔ `Vapor<s2>` | $10^{-6}\text{ К/Вт}$ | Осевой паровой канал |
+| `<HP>_R_Wick_Vapor_<s>` | `Wick<s>` ↔ `Vapor` | $\dfrac{0.5\, R_{\text{wick}, s}}{\psi_{\text{spread}}}$ | Внутренняя половина фитиля до единого безмассового узла пара |
+| `<HP>_R_Wall_<s1>_<s2>` | `Wall<s1>` ↔ `Wall<s2>` | $R_{\text{wall,ax}}^{(s_1\text{-}s_2)}$ | Осевая теплопроводность корпуса (создаётся только при `include_axial_adiabatic = true`) |
+| `<HP>_R_Wick_<s1>_<s2>` | `Wick<s1>` ↔ `Wick<s2>` | $R_{\text{wick,ax}}^{(s_1\text{-}s_2)}$ | Осевая теплопроводность фитиля (создаётся только при `include_axial_adiabatic = true`) |
 
 ### 4. Эмпирический режим (`"mode": "empirical"`) и итоговое эффективное сопротивление
 
@@ -185,6 +184,28 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 
 ---
 
+## 2D-режим по граням (`"mode": "2d"`)
+
+Режим `"mode": "2d"` предназначен для упрощённых 3D-параллелепипедов без разбиения на зоны `Evap / Adiab / Cond`, труб с перекрывающимися по оси зонами нагрева и охлаждения (например, бутерброд *«CPU снизу → массив ТТ → радиатор сверху»*), а также для плоских испарительных камер:
+
+- **Погранная топология «звезда» (`Face_i ↔ Vapor`)**: каждая активная CAD-грань $i$ площадью $A_i$ подключается собственной независимой ветвью к единому безмассовому узлу `<HP>_Vapor` с сопротивлением:
+  $$R_i(T) = \frac{r''_{\text{wall}}(T) + r''_{\text{wick}}(T)}{A_i}, \qquad r''_{\text{wall}} = \frac{t_{\text{wall,eff}}}{k_w(T)}, \qquad r''_{\text{wick}} = \frac{t_{\text{wick,eff}}}{k_{\text{eff}}(T)}$$
+  Для плоских труб/коробок $t_{\text{wall,eff}} = t_{\text{wall}},\; t_{\text{wick,eff}} = t_{\text{wick}}$; для круглых труб $t_{\text{wall,eff}} = r_{\text{wall,out}} \ln(r_{\text{wall,out}}/r_{\text{wall,in}})$, $t_{\text{wick,eff}} = r_{\text{wall,out}} \ln(r_{\text{wall,in}}/r_{\text{vapor}})$. Длины `L_evap`, `L_adiab`, `L_cond` и ширина/высота в этом режиме не требуются — можно переиспользовать существующие пресеты материалов и толщин.
+- **Автоопределение испарения и конденсации**: на каждой итерации вычисляется $T_{\text{vapor}} = \dfrac{\sum G_i T_i}{\sum G_i}$ и $Q_i = G_i(T_i - T_{\text{vapor}})$ — грани с $Q_i > 0$ работают как испаритель, с $Q_i < 0$ — как конденсатор.
+- **Одна общая выборка для массива труб**: достаточно выделить активные теплообменные грани (например, верх и низ всех трубок, исключая смежные боковые стенки) в один Named Selection `NS_HP_ALL` и разбить его кнопкой **Split Bulk NS (2D Faces)...** в GUI либо через `"bulk_named_selections": { "faces": "NS_HP_ALL", "preset": "cu_water_flat_12x4" }` в `hp_config.json`.
+- **Чистый пакетный `FieldSummary`**: для многогранных выборок перед 1-й итерацией один раз создаются служебные одногранные выборки `_hp_f_<HP>_<fid>`, благодаря чему чтение температур всех граней идёт за один вызов без правки геометрии между итерациями (сохраняются сетка, `RestartSoln` и `Frozen Flow`).
+
+```json
+"mode": "2d",
+"bulk_named_selections": {
+  "faces": "NS_HP_ALL",
+  "preset": "cu_water_flat_12x4",
+  "create_ns_in_aedt": true
+}
+```
+
+---
+
 ## Эмпирический режим кривой $\Delta T(Q)$ (`"mode": "empirical"`)
 
 Если для реальных тепловых труб известна экспериментальная зависимость перепада температур на поверхности $\Delta T_{\text{surf}}(Q) = \bar{T}_{\text{evap}} - \bar{T}_{\text{cond}}$, задайте глобальный режим `"mode": "empirical"` (единый режим применяется ко всем трубам в запуске). Все аналитические расчёты по геометрии/материалам и адиабатическая секция при этом отключаются, чтобы исключить двойной учёт сопротивлений:
@@ -222,9 +243,9 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 
 - **Верхняя панель**: отображает активный проект/дизайн AEDT, кнопки **Refresh from AEDT** (загрузка сетапов и Named Selections без подвисания UI), **Load JSON** / **Save JSON** (`hp_config.json`) и переключатель темы (Light/Dark).
 - **Вкладка 1 — `Pipes & Geometry`**:
-  - Выбор глобального **Calculation Mode** (`Analytical (Geometry & Materials)` или `Empirical Curve dT(Q) [Adiabatic OFF]`) для всех труб расчёта.
-  - Управление списком труб (`+ Add`, `Clone`, `Delete`, `Enable / Disable`), кнопка **Auto-detect NS** для автопоиска труб по индивидуальным Named Selections, а также **Split Bulk NS (Evap / Cond)...** для автоматической разбивки 2–3 общих выборок по 3D-телам труб.
-  - В режиме **Analytical**: переключение сечения (**Rounded Rect (CFD Box)** / **Circular**), управление переиспользуемыми **Presets**, встроенные шаблоны материалов (Copper+Water, Aluminum+Ammonia, SS316+Sodium) и выбор Named Selections из выпадающих списков AEDT.
+  - Выбор глобального **Calculation Mode** (`Analytical 1D (Evap / Adiab / Cond)`, `2D Face-Based (Single Vapor Node)` или `Empirical Curve dT(Q) [Adiabatic OFF]`) для всех труб расчёта.
+  - Управление списком труб (`+ Add`, `Clone`, `Delete`, `Enable / Disable`), кнопка **Auto-detect NS** для автопоиска труб по индивидуальным Named Selections, а также **Split Bulk NS...** для автоматической разбивки общих выборок по 3D-телам труб (2–3 выборки в 1D/Empirical или **одна** выборка `Active Faces` в 2D).
+  - В режимах **Analytical 1D** и **2D Face-Based**: переключение сечения (**Rounded Rect (CFD Box)** / **Circular**), управление переиспользуемыми **Presets**, встроенные шаблоны материалов (Copper+Water, Aluminum+Ammonia, SS316+Sodium) и выбор Named Selections из выпадающих списков AEDT (в 2D поля осевых длин и ширины/высоты автоматически блокируются, оставляя только толщины и материалы).
   - В режиме **Empirical**: редактирование таблицы `(Q [W], dT [K/°C])`, **Import CSV / TXT**, **Paste (Excel)** из буфера обмена и сохранение кривых в пресеты.
   - **Live Physics Preview** пересчитывает сопротивления (или диапазон `R_tot(Q)` и рабочую точку `Q0`) в реальном времени при редактировании.
 - **Вкладка 2 — `Solver & Output`**: выбор сетапа Icepak, опциональное указание проекта/дизайна, глобальная начальная температура, `ns_pattern`, параметры сопряжённой сходимости (`n_max_iter`, `dT_tol`, `dQ_tol`, `relaxation`, `rebuild_dT_min`), флажки ускорения (**Preserve mesh & continue from previous solution**, **Frozen flow after iteration 1**) и пути сохранения CSV.
@@ -244,7 +265,7 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
 
 ## Справочник параметров конфигурации (`hp_config.json`)
 
-- `mode` — глобальный режим расчёта для всех труб: `"analytical"` (по умолчанию) или `"empirical"`.
+- `mode` — глобальный режим расчёта для всех труб: `"analytical"` (по умолчанию), `"2d"` (погранный 2D-режим) или `"empirical"`.
 - `project`, `design`, `setup` — опциональный выбор проекта/дизайна в активном окне AEDT (`null` — использовать текущие активные) и имя расчётного Setup.
 - `build_only` — если `true`, только строит сети без запуска расчёта.
 - `solve_only` — если `true`, пропускает начальное построение сетей (проверяя наличие ГУ `Network` для всех активных труб в Icepak) и сразу запускает итерационный расчёт.

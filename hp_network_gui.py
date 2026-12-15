@@ -603,6 +603,7 @@ class HPNetworkGUI:
         self.var_ns_evap = tk.StringVar()
         self.var_ns_adiab = tk.StringVar()
         self.var_ns_cond = tk.StringVar()
+        self.var_ns_faces = tk.StringVar()
         self.var_ns_hint = tk.StringVar(value="")
 
         # Empirical point editor inputs
@@ -919,11 +920,11 @@ class HPNetworkGUI:
             self.tab_pipes, text="Calculation Mode (applies to all pipes)", style="PyAEDT.TLabelframe", padding=(8, 4)
         )
         mode_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        mode_bar.grid_columnconfigure(2, weight=1)
+        mode_bar.grid_columnconfigure(3, weight=1)
 
         ttk.Radiobutton(
             mode_bar,
-            text="Analytical (Geometry & Materials)",
+            text="Analytical 1D (Evap / Adiab / Cond)",
             value="analytical",
             variable=self.var_mode,
             style="PyAEDT.TRadiobutton",
@@ -931,12 +932,20 @@ class HPNetworkGUI:
         ).grid(row=0, column=0, sticky="w", padx=(0, 14))
         ttk.Radiobutton(
             mode_bar,
+            text="2D Face-Based (Single Vapor Node)",
+            value="2d",
+            variable=self.var_mode,
+            style="PyAEDT.TRadiobutton",
+            command=self._on_mode_changed,
+        ).grid(row=0, column=1, sticky="w", padx=(0, 14))
+        ttk.Radiobutton(
+            mode_bar,
             text="Empirical Curve dT(Q)  [Adiabatic OFF]",
             value="empirical",
             variable=self.var_mode,
             style="PyAEDT.TRadiobutton",
             command=self._on_mode_changed,
-        ).grid(row=0, column=1, sticky="w", padx=(0, 14))
+        ).grid(row=0, column=2, sticky="w", padx=(0, 14))
 
         self.frm_global_q0 = ttk.Frame(mode_bar, style="PyAEDT.TFrame")
         ttk.Label(self.frm_global_q0, text="Global Initial Q0 (W, blank=auto):", style="PyAEDT.TLabel").pack(
@@ -1072,18 +1081,29 @@ class HPNetworkGUI:
             preset_btns, text="+ New Preset", style="PyAEDT.TButton", command=self.create_preset_dialog
         ).pack(side="left")
 
-        # Named Selections row
-        ttk.Label(grp_id, text="Evap NS:", style="PyAEDT.TLabel").grid(row=2, column=0, sticky="w", pady=(4, 2))
-        self.cb_ns_evap = ttk.Combobox(grp_id, textvariable=self.var_ns_evap, style="PyAEDT.TCombobox")
-        self.cb_ns_evap.grid(row=2, column=1, sticky="ew", padx=(4, 8), pady=(4, 2))
+        # Named Selections row (swaps between 1D Evap/Adiab/Cond and 2D Active Faces)
+        self.frm_ns_1d = ttk.Frame(grp_id, style="PyAEDT.TFrame")
+        self.frm_ns_1d.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(4, 2))
+        for col_i in (1, 3, 5):
+            self.frm_ns_1d.grid_columnconfigure(col_i, weight=1)
 
-        ttk.Label(grp_id, text="Adiab NS:", style="PyAEDT.TLabel").grid(row=2, column=2, sticky="e", pady=(4, 2))
-        self.cb_ns_adiab = ttk.Combobox(grp_id, textvariable=self.var_ns_adiab, style="PyAEDT.TCombobox")
-        self.cb_ns_adiab.grid(row=2, column=3, sticky="ew", padx=(4, 8), pady=(4, 2))
+        ttk.Label(self.frm_ns_1d, text="Evap NS:", style="PyAEDT.TLabel").grid(row=0, column=0, sticky="w")
+        self.cb_ns_evap = ttk.Combobox(self.frm_ns_1d, textvariable=self.var_ns_evap, style="PyAEDT.TCombobox")
+        self.cb_ns_evap.grid(row=0, column=1, sticky="ew", padx=(4, 8))
 
-        ttk.Label(grp_id, text="Cond NS:", style="PyAEDT.TLabel").grid(row=2, column=4, sticky="e", pady=(4, 2))
-        self.cb_ns_cond = ttk.Combobox(grp_id, textvariable=self.var_ns_cond, style="PyAEDT.TCombobox")
-        self.cb_ns_cond.grid(row=2, column=5, sticky="ew", padx=(4, 0), pady=(4, 2))
+        ttk.Label(self.frm_ns_1d, text="Adiab NS:", style="PyAEDT.TLabel").grid(row=0, column=2, sticky="e")
+        self.cb_ns_adiab = ttk.Combobox(self.frm_ns_1d, textvariable=self.var_ns_adiab, style="PyAEDT.TCombobox")
+        self.cb_ns_adiab.grid(row=0, column=3, sticky="ew", padx=(4, 8))
+
+        ttk.Label(self.frm_ns_1d, text="Cond NS:", style="PyAEDT.TLabel").grid(row=0, column=4, sticky="e")
+        self.cb_ns_cond = ttk.Combobox(self.frm_ns_1d, textvariable=self.var_ns_cond, style="PyAEDT.TCombobox")
+        self.cb_ns_cond.grid(row=0, column=5, sticky="ew", padx=(4, 0))
+
+        self.frm_ns_2d = ttk.Frame(grp_id, style="PyAEDT.TFrame")
+        self.frm_ns_2d.grid_columnconfigure(1, weight=1)
+        ttk.Label(self.frm_ns_2d, text="Active Faces NS:", style="PyAEDT.TLabel").grid(row=0, column=0, sticky="w")
+        self.cb_ns_faces = ttk.Combobox(self.frm_ns_2d, textvariable=self.var_ns_faces, style="PyAEDT.TCombobox")
+        self.cb_ns_faces.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
         ttk.Label(grp_id, textvariable=self.var_ns_hint, style="PyAEDT.Muted.TLabel").grid(
             row=3, column=0, columnspan=6, sticky="w", pady=(2, 0)
@@ -1124,20 +1144,17 @@ class HPNetworkGUI:
             command=self._on_shape_changed,
         ).pack(side="left")
 
-        # Axial lengths (shared)
+        # Axial lengths (1D analytical only; disabled in 2D mode)
         ttk.Label(geo, text="L_evap:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=2)
-        ttk.Entry(geo, textvariable=self.var_L_evap, style="PyAEDT.TEntry", width=11).grid(
-            row=1, column=1, sticky="ew", padx=(4, 8), pady=2
-        )
+        self.ent_L_evap = ttk.Entry(geo, textvariable=self.var_L_evap, style="PyAEDT.TEntry", width=11)
+        self.ent_L_evap.grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=2)
         ttk.Label(geo, text="L_adiab:", style="PyAEDT.TLabel").grid(row=1, column=2, sticky="w", pady=2)
-        ttk.Entry(geo, textvariable=self.var_L_adiab, style="PyAEDT.TEntry", width=11).grid(
-            row=1, column=3, sticky="ew", padx=(4, 0), pady=2
-        )
+        self.ent_L_adiab = ttk.Entry(geo, textvariable=self.var_L_adiab, style="PyAEDT.TEntry", width=11)
+        self.ent_L_adiab.grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=2)
 
         ttk.Label(geo, text="L_cond:", style="PyAEDT.TLabel").grid(row=2, column=0, sticky="w", pady=2)
-        ttk.Entry(geo, textvariable=self.var_L_cond, style="PyAEDT.TEntry", width=11).grid(
-            row=2, column=1, sticky="ew", padx=(4, 8), pady=2
-        )
+        self.ent_L_cond = ttk.Entry(geo, textvariable=self.var_L_cond, style="PyAEDT.TEntry", width=11)
+        self.ent_L_cond.grid(row=2, column=1, sticky="ew", padx=(4, 8), pady=2)
 
         # Dynamic shape container
         self.frm_rect_dims = ttk.Frame(geo, style="PyAEDT.TFrame")
@@ -1145,18 +1162,15 @@ class HPNetworkGUI:
         self.frm_rect_dims.grid_columnconfigure(3, weight=1)
 
         ttk.Label(self.frm_rect_dims, text="width:", style="PyAEDT.TLabel").grid(row=0, column=0, sticky="w", pady=2)
-        ttk.Entry(self.frm_rect_dims, textvariable=self.var_width, style="PyAEDT.TEntry", width=11).grid(
-            row=0, column=1, sticky="ew", padx=(4, 8), pady=2
-        )
+        self.ent_width = ttk.Entry(self.frm_rect_dims, textvariable=self.var_width, style="PyAEDT.TEntry", width=11)
+        self.ent_width.grid(row=0, column=1, sticky="ew", padx=(4, 8), pady=2)
         ttk.Label(self.frm_rect_dims, text="height:", style="PyAEDT.TLabel").grid(row=0, column=2, sticky="w", pady=2)
-        ttk.Entry(self.frm_rect_dims, textvariable=self.var_height, style="PyAEDT.TEntry", width=11).grid(
-            row=0, column=3, sticky="ew", padx=(4, 0), pady=2
-        )
+        self.ent_height = ttk.Entry(self.frm_rect_dims, textvariable=self.var_height, style="PyAEDT.TEntry", width=11)
+        self.ent_height.grid(row=0, column=3, sticky="ew", padx=(4, 0), pady=2)
 
         ttk.Label(self.frm_rect_dims, text="r_corner:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=2)
-        ttk.Entry(self.frm_rect_dims, textvariable=self.var_r_corner, style="PyAEDT.TEntry", width=11).grid(
-            row=1, column=1, sticky="ew", padx=(4, 8), pady=2
-        )
+        self.ent_r_corner = ttk.Entry(self.frm_rect_dims, textvariable=self.var_r_corner, style="PyAEDT.TEntry", width=11)
+        self.ent_r_corner.grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=2)
         ttk.Label(self.frm_rect_dims, text="t_wall:", style="PyAEDT.TLabel").grid(row=1, column=2, sticky="w", pady=2)
         ttk.Entry(self.frm_rect_dims, textvariable=self.var_t_wall, style="PyAEDT.TEntry", width=11).grid(
             row=1, column=3, sticky="ew", padx=(4, 0), pady=2
@@ -1166,12 +1180,13 @@ class HPNetworkGUI:
         ttk.Entry(self.frm_rect_dims, textvariable=self.var_t_wick, style="PyAEDT.TEntry", width=11).grid(
             row=2, column=1, sticky="ew", padx=(4, 8), pady=2
         )
-        ttk.Checkbutton(
+        self.chk_cfd_sharp_box = ttk.Checkbutton(
             self.frm_rect_dims,
             text="CFD sharp box",
             variable=self.var_cfd_sharp_box,
             style="PyAEDT.TCheckbutton",
-        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=2)
+        )
+        self.chk_cfd_sharp_box.grid(row=2, column=2, columnspan=2, sticky="w", pady=2)
 
         self.frm_circ_dims = ttk.Frame(geo, style="PyAEDT.TFrame")
         self.frm_circ_dims.grid_columnconfigure(1, weight=1)
@@ -1236,12 +1251,13 @@ class HPNetworkGUI:
             row=2, column=3, sticky="ew", padx=(4, 0), pady=2
         )
 
-        ttk.Checkbutton(
+        self.chk_include_axial = ttk.Checkbutton(
             mat,
-            text="Include axial adiabatic links",
+            text="Include axial wall/wick conduction",
             variable=self.var_include_axial,
             style="PyAEDT.TCheckbutton",
-        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 2))
+        )
+        self.chk_include_axial.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 2))
 
         ttk.Checkbutton(
             mat,
@@ -1568,7 +1584,10 @@ class HPNetworkGUI:
         if self._active_mode == "empirical":
             pts = eff.get("dT_vs_Q") or []
             return f"{len(pts)} pts" if pts else "No pts"
-        return "Rect" if _pipe_shape(eff.get("dims") or {}) == "rounded_rect" else "Circ"
+        is_rect = _pipe_shape(eff.get("dims") or {}) == "rounded_rect"
+        if self._active_mode == "2d":
+            return "2D Flat" if is_rect else "2D Circ"
+        return "Rect" if is_rect else "Circ"
 
     def _apply_mode_visibility(self) -> None:
         mode = self._active_mode
@@ -1576,13 +1595,49 @@ class HPNetworkGUI:
             self.grp_gm.grid_forget()
             self.grp_emp.grid(row=1, column=0, sticky="ew", pady=(0, 6))
             self.frm_global_q0.grid(row=0, column=3, sticky="e")
+            self.frm_ns_2d.grid_forget()
+            self.frm_ns_1d.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(4, 2))
             self.cb_ns_adiab.configure(state="disabled")
+            self.btn_split_bulk.configure(text="Split Bulk NS (Evap / Cond)...")
             self.grp_prev.configure(text="Live Physics Preview (Empirical dT(Q) Curve)")
+        elif mode == "2d":
+            self.grp_emp.grid_forget()
+            self.grp_gm.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+            self.frm_global_q0.grid_forget()
+            self.frm_ns_1d.grid_forget()
+            self.frm_ns_2d.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(4, 2))
+            for w in (
+                self.ent_L_evap,
+                self.ent_L_adiab,
+                self.ent_L_cond,
+                self.ent_width,
+                self.ent_height,
+                self.ent_r_corner,
+                self.chk_cfd_sharp_box,
+                self.chk_include_axial,
+            ):
+                w.configure(state="disabled")
+            self.btn_split_bulk.configure(text="Split Bulk NS (2D Faces)...")
+            self.grp_prev.configure(text="Live Physics Preview (2D Face-Based -> Single Vapor Node)")
         else:
             self.grp_emp.grid_forget()
             self.grp_gm.grid(row=1, column=0, sticky="ew", pady=(0, 6))
             self.frm_global_q0.grid_forget()
+            self.frm_ns_2d.grid_forget()
+            self.frm_ns_1d.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(4, 2))
             self.cb_ns_adiab.configure(state="normal")
+            for w in (
+                self.ent_L_evap,
+                self.ent_L_adiab,
+                self.ent_L_cond,
+                self.ent_width,
+                self.ent_height,
+                self.ent_r_corner,
+                self.chk_cfd_sharp_box,
+                self.chk_include_axial,
+            ):
+                w.configure(state="normal")
+            self.btn_split_bulk.configure(text="Split Bulk NS (Evap / Cond)...")
             self.grp_prev.configure(text="Live Physics Preview (Zuo & Faghri / Guo et al.)")
         if self._selected_pipe:
             self._update_ns_hint(self._selected_pipe)
@@ -1675,6 +1730,7 @@ class HPNetworkGUI:
             self.var_ns_evap.set(self._format_ns_value(ns.get("evap", "")))
             self.var_ns_adiab.set(self._format_ns_value(ns.get("adiab", "")))
             self.var_ns_cond.set(self._format_ns_value(ns.get("cond", "")))
+            self.var_ns_faces.set(self._format_ns_value(ns.get("faces", "")))
             self._update_ns_hint(hp_name)
 
             shape = _pipe_shape(dims)
@@ -1701,7 +1757,13 @@ class HPNetworkGUI:
             self.var_k_wick_solid.set(str(mats.get("k_wick_solid", 385.0)))
             self.var_porosity.set(str(mats.get("porosity", 0.6)))
             self.var_fluid_k_const.set(str(mats.get("fluid_k_constant", 0.65)))
-            self.var_include_axial.set(bool(eff.get("include_axial_adiabatic", True)))
+            if "include_axial" in eff:
+                inc_ax_val = bool(eff["include_axial"])
+            elif "include_axial_conduction" in eff:
+                inc_ax_val = bool(eff["include_axial_conduction"])
+            else:
+                inc_ax_val = bool(eff.get("include_axial_adiabatic", True))
+            self.var_include_axial.set(inc_ax_val)
 
             pts = mats.get("fluid_k_points")
             if pts:
@@ -1727,6 +1789,14 @@ class HPNetworkGUI:
     def _update_ns_hint(self, hp_name: str) -> None:
         pat = self.var_ns_pattern.get().strip() or "NS_{SEC}_{PIPE}"
         try:
+            if self._active_mode == "2d":
+                pat_2d = str(self.cfg.get("ns_2d_pattern") or "NS_{PIPE}")
+                f_auto = pat_2d.format(PIPE=hp_name, pipe=hp_name.lower())
+                self.var_ns_hint.set(
+                    f"2D mode: select all active heat-exchange faces (e.g. top + bottom). "
+                    f"Blank auto-resolves -> {f_auto} (or comma-separated NS names)."
+                )
+                return
             e = pat.format(PIPE=hp_name, pipe=hp_name.lower(), SEC="EVAP", sec="evap")
             a = pat.format(PIPE=hp_name, pipe=hp_name.lower(), SEC="ADIAB", sec="adiab")
             c = pat.format(PIPE=hp_name, pipe=hp_name.lower(), SEC="COND", sec="cond")
@@ -2023,7 +2093,12 @@ class HPNetworkGUI:
                 entry["initial_temperature"] = init_t_str
 
         ns: dict[str, Any] = {}
-        for key, var in (("evap", self.var_ns_evap), ("adiab", self.var_ns_adiab), ("cond", self.var_ns_cond)):
+        for key, var in (
+            ("evap", self.var_ns_evap),
+            ("adiab", self.var_ns_adiab),
+            ("cond", self.var_ns_cond),
+            ("faces", self.var_ns_faces),
+        ):
             parsed_ns = self._parse_ns_value(var.get())
             if parsed_ns:
                 ns[key] = parsed_ns
@@ -2098,8 +2173,9 @@ class HPNetworkGUI:
     def _load_solver_fields_from_cfg(self) -> None:
         self._loading_pipe = True
         try:
-            mode = str(self.cfg.get("mode") or "analytical").strip().lower()
-            if mode not in ("analytical", "empirical"):
+            try:
+                mode = hp.get_calc_mode(self.cfg)
+            except Exception:
                 mode = "analytical"
             self._active_mode = mode
             self.var_mode.set(mode)
@@ -2228,6 +2304,29 @@ class HPNetworkGUI:
                 self.var_preview_text.set(f"[Invalid empirical curve] {exc}")
             return
 
+        if self._active_mode == "2d":
+            try:
+                dims, mats, _ = self._collect_editor_dims_materials()
+                t_str = self.var_pipe_init_t.get().strip() or self.var_global_init_t.get().strip() or "350"
+                t_eval = hp.to_kelvin(t_str)
+                res_2d = hp.HeatPipe2DResistance({"dims": dims, "materials": mats})
+                s = res_2d.summary(t_eval)
+                lines = [
+                    f"Pipe: {self._selected_pipe}   Mode: 2D Face-Based ({s['shape']})   "
+                    f"T_eval: {s['T_eval']:.1f} K ({s['T_eval'] - 273.15:.1f} °C)",
+                    f"k_w = {s['k_wall']:.1f} W/mK   |   k_l = {s['k_liquid']:.4f} W/mK   |   "
+                    f"k_eff (Zuo Eq.21) = {s['k_eff']:.4f} W/mK",
+                    f"t_wall_eff = {s['t_wall_eff'] * 1e3:.3f} mm   |   t_wick_eff = {s['t_wick_eff'] * 1e3:.3f} mm",
+                    f"r''_wall = {s['r_spec_wall'] * 1e4:.4f} cm²·K/W   |   "
+                    f"r''_wick = {s['r_spec_wick'] * 1e4:.4f} cm²·K/W   |   "
+                    f"r''_tot = {s['r_spec_total'] * 1e4:.4f} cm²·K/W",
+                    "Per-face branch: R_i = r''_tot / A_i -> single Vapor node (Evap/Cond detected automatically).",
+                ]
+                self.var_preview_text.set("\n".join(lines))
+            except Exception as exc:
+                self.var_preview_text.set(f"[Invalid 2D parameters] {exc}")
+            return
+
         try:
             dims, mats, inc_ax = self._collect_editor_dims_materials()
             t_str = self.var_pipe_init_t.get().strip() or self.var_global_init_t.get().strip() or "350"
@@ -2260,7 +2359,7 @@ class HPNetworkGUI:
                 f"k_l = {s['k_liquid']:.4f} W/mK   |   k_eff (Zuo Eq.21) = {s['k_eff']:.4f} W/mK",
                 f"R_evap  = {_fmt_sci(s['R_evap'])} K/W   |   R_adiab = {r_adiab_str}   |   "
                 f"R_cond = {_fmt_sci(s['R_cond'])} K/W",
-                f"R_wall_ax = {r_wax_str}   |   R_wick_ax = {r_kax_str}",
+                f"R_wall_ax = {r_wax_str}   |   R_wick_ax = {r_kax_str}   |   Vapor: single node",
                 f"P_real / P_cad = {s['P_real'] * 1e3:.2f} / {s['P_cad'] * 1e3:.2f} mm ({p_ratio:.3f})   |   "
                 f"A_wall = {s['A_wall'] * 1e6:.2f} mm²   A_wick = {s['A_wick'] * 1e6:.2f} mm²",
             ]
@@ -2453,11 +2552,13 @@ class HPNetworkGUI:
     @staticmethod
     def _format_ns_value(val: Any) -> str:
         if isinstance(val, list):
-            return "[" + ", ".join(str(int(x)) for x in val) + "]"
+            if all(isinstance(x, int) for x in val):
+                return "[" + ", ".join(str(int(x)) for x in val) + "]"
+            return ", ".join(str(x) for x in val)
         return "" if val is None else str(val)
 
     @staticmethod
-    def _parse_ns_value(raw: str) -> str | list[int] | None:
+    def _parse_ns_value(raw: str) -> str | list[int] | list[str] | None:
         s = str(raw or "").strip()
         if not s:
             return None
@@ -2467,6 +2568,11 @@ class HPNetworkGUI:
                 parts = [p.strip() for p in inner.split(",")]
                 if all(p.lstrip("-").isdigit() for p in parts):
                     return [int(p) for p in parts]
+        if "," in s:
+            parts = [p.strip() for p in s.split(",") if p.strip()]
+            if len(parts) > 1:
+                return parts
+            return parts[0] if parts else None
         return s
 
     @staticmethod
@@ -2482,13 +2588,14 @@ class HPNetworkGUI:
         return cands[0]
 
     def open_split_bulk_ns_dialog(self) -> None:
-        """Open a modal dialog to split bulk Evap/Cond/(Adiab) Named Selections by body."""
+        """Open a modal dialog to split bulk Named Selections by owning 3D pipe body."""
         if self._busy:
             return
 
+        is_2d = self._active_mode == "2d"
         colors = self.theme.dark if self.theme_name == "dark" else self.theme.light
         dlg = tk.Toplevel(self.root)
-        dlg.title("Split Bulk Named Selections by Pipe Body")
+        dlg.title("Split Bulk Named Selections by Pipe Body (2D)" if is_2d else "Split Bulk Named Selections by Pipe Body")
         dlg.configure(bg=colors["widget_bg"])
         dlg.transient(self.root)
         dlg.grab_set()
@@ -2498,15 +2605,27 @@ class HPNetworkGUI:
         frm.grid(row=0, column=0, sticky="nsew")
         frm.grid_columnconfigure(1, weight=1)
 
-        hint_text = (
-            "Select or type one bulk Named Selection for all evaporator faces and one for all\n"
-            "condenser faces. Faces are grouped automatically by their 3D pipe body."
-        )
-        if not self.aedt_ns:
-            hint_text += (
-                "\n(AEDT 2026.1 may not list unsaved Named Selections — type their exact names,\n"
-                "e.g. NS_EVAP_ALL and NS_COND_ALL, or click Refresh from AEDT first.)"
+        if is_2d:
+            hint_text = (
+                "Select or type ONE bulk Named Selection containing all active heat-exchange faces\n"
+                "(e.g. top + bottom faces of all heat pipes in the array). Faces are grouped\n"
+                "automatically by their 3D pipe body (each pipe needs >= 2 active faces)."
             )
+            if not self.aedt_ns:
+                hint_text += (
+                    "\n(AEDT 2026.1 may not list unsaved Named Selections — type the exact name,\n"
+                    "e.g. NS_HP_ALL, or click Refresh from AEDT first.)"
+                )
+        else:
+            hint_text = (
+                "Select or type one bulk Named Selection for all evaporator faces and one for all\n"
+                "condenser faces. Faces are grouped automatically by their 3D pipe body."
+            )
+            if not self.aedt_ns:
+                hint_text += (
+                    "\n(AEDT 2026.1 may not list unsaved Named Selections — type their exact names,\n"
+                    "e.g. NS_EVAP_ALL and NS_COND_ALL, or click Refresh from AEDT first.)"
+                )
 
         ttk.Label(
             frm,
@@ -2515,41 +2634,55 @@ class HPNetworkGUI:
             justify="left",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
-        var_evap = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "evap"))
-        var_cond = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "cond"))
-        var_adiab = tk.StringVar(
-            value="" if self._active_mode == "empirical" else self._guess_bulk_ns(self.aedt_ns, "adiab")
-        )
         presets = sorted((self.cfg.get("presets") or {}).keys())
         auto_preset_label = "(Default / Auto)"
         var_preset = tk.StringVar(value=auto_preset_label)
         var_create_ns = tk.BooleanVar(value=True)
         var_replace = tk.BooleanVar(value=False)
 
-        ttk.Label(frm, text="Bulk Evaporator NS:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(
-            frm, textvariable=var_evap, values=self.aedt_ns, style="PyAEDT.TCombobox", width=34
-        ).grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
+        if is_2d:
+            var_faces = tk.StringVar(
+                value=self._guess_bulk_ns(self.aedt_ns, "hp") or self._guess_bulk_ns(self.aedt_ns, "face")
+            )
+            ttk.Label(frm, text="Bulk Active Faces NS:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+            ttk.Combobox(
+                frm, textvariable=var_faces, values=self.aedt_ns, style="PyAEDT.TCombobox", width=34
+            ).grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
+            row_preset = 2
+        else:
+            var_evap = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "evap"))
+            var_cond = tk.StringVar(value=self._guess_bulk_ns(self.aedt_ns, "cond"))
+            var_adiab = tk.StringVar(
+                value="" if self._active_mode == "empirical" else self._guess_bulk_ns(self.aedt_ns, "adiab")
+            )
 
-        ttk.Label(frm, text="Bulk Condenser NS:", style="PyAEDT.TLabel").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Combobox(
-            frm, textvariable=var_cond, values=self.aedt_ns, style="PyAEDT.TCombobox", width=34
-        ).grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=4)
+            ttk.Label(frm, text="Bulk Evaporator NS:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+            ttk.Combobox(
+                frm, textvariable=var_evap, values=self.aedt_ns, style="PyAEDT.TCombobox", width=34
+            ).grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
 
-        ttk.Label(frm, text="Bulk Adiabatic NS (opt.):", style="PyAEDT.TLabel").grid(
-            row=3, column=0, sticky="w", pady=4
+            ttk.Label(frm, text="Bulk Condenser NS:", style="PyAEDT.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+            ttk.Combobox(
+                frm, textvariable=var_cond, values=self.aedt_ns, style="PyAEDT.TCombobox", width=34
+            ).grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+            ttk.Label(frm, text="Bulk Adiabatic NS (opt.):", style="PyAEDT.TLabel").grid(
+                row=3, column=0, sticky="w", pady=4
+            )
+            cb_adiab = ttk.Combobox(
+                frm,
+                textvariable=var_adiab,
+                values=[""] + self.aedt_ns,
+                style="PyAEDT.TCombobox",
+                width=34,
+                state="disabled" if self._active_mode == "empirical" else "normal",
+            )
+            cb_adiab.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
+            row_preset = 4
+
+        ttk.Label(frm, text="Preset for new pipes:", style="PyAEDT.TLabel").grid(
+            row=row_preset, column=0, sticky="w", pady=4
         )
-        cb_adiab = ttk.Combobox(
-            frm,
-            textvariable=var_adiab,
-            values=[""] + self.aedt_ns,
-            style="PyAEDT.TCombobox",
-            width=34,
-            state="disabled" if self._active_mode == "empirical" else "normal",
-        )
-        cb_adiab.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
-
-        ttk.Label(frm, text="Preset for new pipes:", style="PyAEDT.TLabel").grid(row=4, column=0, sticky="w", pady=4)
         ttk.Combobox(
             frm,
             textvariable=var_preset,
@@ -2557,49 +2690,102 @@ class HPNetworkGUI:
             state="readonly",
             style="PyAEDT.TCombobox",
             width=34,
-        ).grid(row=4, column=1, sticky="ew", padx=(10, 0), pady=4)
+        ).grid(row=row_preset, column=1, sticky="ew", padx=(10, 0), pady=4)
 
+        create_lbl = (
+            "Create per-pipe Named Selections in AEDT (NS_{PIPE})"
+            if is_2d
+            else "Create per-pipe Named Selections in AEDT (NS_{SEC}_{PIPE})"
+        )
         ttk.Checkbutton(
             frm,
-            text="Create per-pipe Named Selections in AEDT (NS_{SEC}_{PIPE})",
+            text=create_lbl,
             variable=var_create_ns,
             style="PyAEDT.TCheckbutton",
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        ).grid(row=row_preset + 1, column=0, columnspan=2, sticky="w", pady=(8, 2))
 
         ttk.Checkbutton(
             frm,
             text="Replace existing pipe list in GUI",
             variable=var_replace,
             style="PyAEDT.TCheckbutton",
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 10))
+        ).grid(row=row_preset + 2, column=0, columnspan=2, sticky="w", pady=(2, 10))
 
         btns = ttk.Frame(frm, style="PyAEDT.TFrame")
-        btns.grid(row=7, column=0, columnspan=2, sticky="e")
+        btns.grid(row=row_preset + 3, column=0, columnspan=2, sticky="e")
 
         def _on_ok() -> None:
-            ev = var_evap.get().strip()
-            co = var_cond.get().strip()
-            ad = "" if self._active_mode == "empirical" else var_adiab.get().strip()
-            if not ev or not co:
-                if self.show_dialogs:
-                    messagebox.showerror(
-                        "Split Bulk NS", "Please select both Evaporator and Condenser Named Selections.", parent=dlg
-                    )
-                return
             pr = var_preset.get()
             preset_val = None if pr == auto_preset_label else pr
-            dlg.destroy()
-            self.split_bulk_ns_async(
-                evap_ns=ev,
-                cond_ns=co,
-                adiab_ns=ad or None,
-                preset_name=preset_val,
-                create_ns_in_aedt=bool(var_create_ns.get()),
-                replace_existing=bool(var_replace.get()),
-            )
+            if is_2d:
+                fc = var_faces.get().strip()
+                if not fc:
+                    if self.show_dialogs:
+                        messagebox.showerror(
+                            "Split Bulk NS", "Please select or enter the bulk Active Faces Named Selection.", parent=dlg
+                        )
+                    return
+                dlg.destroy()
+                self.split_bulk_2d_ns_async(
+                    faces_ns=fc,
+                    preset_name=preset_val,
+                    create_ns_in_aedt=bool(var_create_ns.get()),
+                    replace_existing=bool(var_replace.get()),
+                )
+            else:
+                ev = var_evap.get().strip()
+                co = var_cond.get().strip()
+                ad = "" if self._active_mode == "empirical" else var_adiab.get().strip()
+                if not ev or not co:
+                    if self.show_dialogs:
+                        messagebox.showerror(
+                            "Split Bulk NS", "Please select both Evaporator and Condenser Named Selections.", parent=dlg
+                        )
+                    return
+                dlg.destroy()
+                self.split_bulk_ns_async(
+                    evap_ns=ev,
+                    cond_ns=co,
+                    adiab_ns=ad or None,
+                    preset_name=preset_val,
+                    create_ns_in_aedt=bool(var_create_ns.get()),
+                    replace_existing=bool(var_replace.get()),
+                )
 
         ttk.Button(btns, text="Cancel", style="PyAEDT.TButton", command=dlg.destroy).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Split & Import", style="PyAEDT.ActionLaunch.TButton", command=_on_ok).pack(side="left")
+
+    def split_bulk_2d_ns_async(
+        self,
+        faces_ns: str,
+        preset_name: str | None = None,
+        create_ns_in_aedt: bool = True,
+        replace_existing: bool = False,
+    ) -> None:
+        """Split a single 2D bulk Named Selection by owning 3D body in a background thread."""
+        if self._busy:
+            return
+        self._commit_current_pipe(refresh_tree=False)
+        proj = self.var_project.get().strip() or None
+        des = self.var_design.get().strip() or None
+        pattern_2d = str(self.cfg.get("ns_2d_pattern") or "NS_{PIPE}")
+
+        self._set_busy(True, f"Splitting 2D bulk NS ({faces_ns}) by 3D pipe body...")
+
+        def _worker() -> None:
+            try:
+                res = hp.inspect_and_split_bulk_2d_ns(
+                    faces_ns=faces_ns,
+                    ns_pattern=pattern_2d,
+                    create_ns_in_aedt=create_ns_in_aedt,
+                    project=proj,
+                    design=des,
+                )
+                self._msg_queue.put(("bulk_split_done", True, res, (preset_name, replace_existing)))
+            except Exception as exc:
+                self._msg_queue.put(("bulk_split_done", False, str(exc), None))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def split_bulk_ns_async(
         self,
@@ -2850,6 +3036,8 @@ class HPNetworkGUI:
             for hp_name, pcfg in active_pipes.items():
                 if mode == "empirical":
                     hp.EmpiricalHeatPipeCurve(pcfg)
+                elif mode == "2d":
+                    hp.HeatPipe2DResistance(pcfg)
                 else:
                     hp.HeatPipeResistance(pcfg)
         except Exception as exc:
@@ -2927,6 +3115,7 @@ class HPNetworkGUI:
         self.cb_ns_evap["values"] = ns_vals
         self.cb_ns_adiab["values"] = ns_vals
         self.cb_ns_cond["values"] = ns_vals
+        self.cb_ns_faces["values"] = ns_vals
 
         self.var_aedt_status.set(
             f"AEDT: {self.aedt_project} / {self.aedt_design} "
@@ -2953,6 +3142,7 @@ class HPNetworkGUI:
             self.cb_ns_evap["values"] = ns_vals
             self.cb_ns_adiab["values"] = ns_vals
             self.cb_ns_cond["values"] = ns_vals
+            self.cb_ns_faces["values"] = ns_vals
 
         discovered: dict[str, dict[str, Any]] = payload.get("pipes") or {}
         if replace_existing:

@@ -11,13 +11,15 @@ The resistance model follows Zuo & Faghri (1998) — "A network thermodynamic
 analysis of the heat pipe" — and Guo et al. (2022) — "An Improved Model of the
 Heat Pipe Based on the Network Method":
 
-    * 3-section, 3-layer node topology (evap / adiab / cond), per section:
+    * 3-section, 3-layer node topology (evap / adiab / cond) with a single
+      massless vapor node (fan/star to saturation node):
         section faces --R_wall/2 (split by area)--> Wall<sec>
                       --(R_wall/2 + R_wick/2)-----> Wick<sec>
-                      --R_wick/2------------------> Vapor<sec>
-    * Axial:  wall nodes joined by calculated axial wall resistance R_wall_ax,
-              wick nodes joined by calculated axial wick resistance R_wick_ax,
-              vapor nodes joined by near-isothermal links (~1e-6 K/W).
+                      --R_wick/2------------------> Vapor (single node)
+    * Optional axial conduction (``include_axial_adiabatic``, default True):
+              when enabled, adjacent wall nodes are joined by R_wall_ax and
+              adjacent wick nodes by R_wick_ax; when disabled, axial wall/wick
+              links are omitted entirely (no dummy high-resistance links).
     * Supports both rounded-rectangle (flattened) heat pipes mapped onto sharp
       rectangular boxes in CFD (``width``, ``height``, ``r_corner``, ``t_wall``,
       ``t_wick``) and circular pipes (``r_wall_out``, ``r_wall_in``, ``r_vapor``).
@@ -276,7 +278,12 @@ class HeatPipeResistance:
         self.k_wall_constant = _float(mat.get("wall_k", 385))
         self.wall_k_points = mat.get("wall_k_points", None)
 
-        self.include_axial = bool(cfg.get("include_axial_adiabatic", True))
+        if "include_axial" in cfg:
+            self.include_axial = bool(cfg["include_axial"])
+        elif "include_axial_conduction" in cfg:
+            self.include_axial = bool(cfg["include_axial_conduction"])
+        else:
+            self.include_axial = bool(cfg.get("include_axial_adiabatic", True))
 
     # --- material properties -------------------------------------------------
 
@@ -458,6 +465,119 @@ class HeatPipeResistance:
             "A_wick": self.area_wick(),
             "P_real": self.p_real_outer(),
             "P_cad": self.p_cad_outer(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 2D face-based (patch) thermal resistance model (single massless Vapor node)
+# ---------------------------------------------------------------------------
+
+
+class HeatPipe2DResistance:
+    """Computes per-face radial resistances to a single massless ``Vapor`` node.
+
+    Designed for 2D heat pipes (e.g. flat boxes sandwiched between CPU and
+    heatsink with axially overlapping heating/cooling faces) and vapor chambers
+    where faces are NOT pre-assigned to fixed Evap / Adiab / Cond zones.
+
+    Each active CAD face ``i`` of area ``A_i`` connects directly to ``Vapor``
+    with resistance inversely proportional to its heat transfer area:
+
+        R_i(T) = (r''_wall(T) + r''_wick(T)) / A_i
+
+    where ``r''_wall = t_wall_eff / k_w(T)`` and ``r''_wick = t_wick_eff / k_eff(T)``:
+    - Flat / box cross-section (``t_wall``, ``t_wick``):
+      ``t_wall_eff = t_wall``, ``t_wick_eff = t_wick``.
+    - Circular cross-section (``r_wall_out``, ``r_wall_in``, ``r_vapor``):
+      ``t_wall_eff = r_wall_out * ln(r_wall_out / r_wall_in)``,
+      ``t_wick_eff = r_wall_out * ln(r_wall_in / r_vapor)``.
+    """
+
+    def __init__(self, cfg: dict):
+        dims = cfg.get("dims") or {}
+        if "t_wall" in dims and "t_wick" in dims:
+            self.shape = "2d_flat"
+            self.t_wall = to_meter(dims["t_wall"])
+            self.t_wick = to_meter(dims["t_wick"])
+            if self.t_wall <= 0.0 or self.t_wick <= 0.0:
+                raise ValueError("t_wall and t_wick must be positive")
+            self.t_wall_eff = self.t_wall
+            self.t_wick_eff = self.t_wick
+        elif "r_wall_out" in dims:
+            self.shape = "2d_circle"
+            r_wall_out = to_meter(dims["r_wall_out"])
+            r_wall_in = to_meter(dims["r_wall_in"])
+            r_vapor = to_meter(dims["r_vapor"])
+            if not (r_wall_out > r_wall_in > r_vapor > 0.0):
+                raise ValueError("Circular dims must satisfy r_wall_out > r_wall_in > r_vapor > 0")
+            self.r_wall_out = r_wall_out
+            self.r_wall_in = r_wall_in
+            self.r_vapor = r_vapor
+            self.t_wall = r_wall_out - r_wall_in
+            self.t_wick = r_wall_in - r_vapor
+            self.t_wall_eff = r_wall_out * math.log(r_wall_out / r_wall_in)
+            self.t_wick_eff = r_wall_out * math.log(r_wall_in / r_vapor)
+        else:
+            raise ValueError(
+                "2D dims must specify either ('t_wall', 't_wick') "
+                "or ('r_wall_out', 'r_wall_in', 'r_vapor')"
+            )
+
+        mat = cfg.get("materials") or {}
+        self.porosity = float(mat.get("porosity", 0.7))
+        self.k_solid = _float(mat.get("k_wick_solid", 16))
+        self.k_liquid_points = mat.get("fluid_k_points", None)
+        self.fluid_k_constant = _float(mat.get("fluid_k_constant", 60))
+        self.k_wall_constant = _float(mat.get("wall_k", 385))
+        self.wall_k_points = mat.get("wall_k_points", None)
+
+    def _k_wall(self, t: float) -> float:
+        if self.wall_k_points:
+            return interpolate(self.wall_k_points, t)
+        return self.k_wall_constant
+
+    def _k_liquid(self, t: float) -> float:
+        if self.k_liquid_points:
+            return interpolate(self.k_liquid_points, t)
+        return self.fluid_k_constant
+
+    def _k_eff(self, t: float) -> float:
+        return k_eff_porous(self._k_liquid(t), self.k_solid, self.porosity)
+
+    def r_spec_wall(self, t: float) -> float:
+        """Area-specific radial wall resistance [m^2*K/W]."""
+        return self.t_wall_eff / self._k_wall(t)
+
+    def r_spec_wick(self, t: float) -> float:
+        """Area-specific radial wick resistance [m^2*K/W]."""
+        return self.t_wick_eff / self._k_eff(t)
+
+    def r_spec_total(self, t: float) -> float:
+        """Total area-specific radial resistance (wall + wick) [m^2*K/W]."""
+        return self.r_spec_wall(t) + self.r_spec_wick(t)
+
+    def face_resistance(self, area_m2: float, t: float) -> float:
+        """Radial resistance [K/W] from one face of area ``area_m2`` to ``Vapor``."""
+        if area_m2 <= 0.0:
+            raise ValueError(f"Face area must be positive, got {area_m2}")
+        return self.r_spec_total(t) / area_m2
+
+    def summary(self, t: float) -> dict:
+        r_sw = self.r_spec_wall(t)
+        r_sk = self.r_spec_wick(t)
+        return {
+            "T_eval": t,
+            "shape": self.shape,
+            "k_wall": self._k_wall(t),
+            "k_liquid": self._k_liquid(t),
+            "k_eff": self._k_eff(t),
+            "t_wall": self.t_wall,
+            "t_wick": self.t_wick,
+            "t_wall_eff": self.t_wall_eff,
+            "t_wick_eff": self.t_wick_eff,
+            "r_spec_wall": r_sw,
+            "r_spec_wick": r_sk,
+            "r_spec_total": r_sw + r_sk,
         }
 
 
@@ -998,6 +1118,125 @@ def resolve_pipe_faces(
     return sec_areas
 
 
+def _resolve_2d_face_spec(ipk, spec) -> list[tuple[int, str | None]]:
+    """Resolve a 2D face specification into ``[(fid, single_face_ns_or_None), ...]``.
+
+    Supports:
+    - a single Named Selection string (e.g. ``"NS_HP1"``);
+    - a list of Named Selection strings (e.g. ``["NS_BOT_HP1", "NS_TOP_HP1"]``);
+    - a list of integer face IDs (e.g. ``[12, 15]``).
+    """
+    if isinstance(spec, str):
+        fids = resolve_named_selection_faces(ipk, spec)
+        single_ns = spec if len(fids) == 1 else None
+        return [(fid, single_ns) for fid in fids]
+    if isinstance(spec, (list, tuple)):
+        if not spec:
+            return []
+        if all(isinstance(x, int) or (isinstance(x, str) and x.strip().isdigit()) for x in spec):
+            return [(int(x), None) for x in spec]
+        out: list[tuple[int, str | None]] = []
+        for item in spec:
+            if isinstance(item, str) and item.strip():
+                fids = resolve_named_selection_faces(ipk, item.strip())
+                single_ns = item.strip() if len(fids) == 1 else None
+                out.extend((fid, single_ns) for fid in fids)
+            elif isinstance(item, int):
+                out.append((int(item), None))
+        return out
+    fids = resolve_named_selection_faces(ipk, spec)
+    return [(fid, None) for fid in fids]
+
+
+def resolve_2d_pipe_geometry(
+    ipk,
+    hp_name: str,
+    cfg: dict,
+    claimed_faces: dict[int, str] | None = None,
+    create_face_ns: bool = True,
+    existing_ns: set[str] | None = None,
+) -> tuple[dict[int, float], dict[int, str | None]]:
+    """Resolve and validate active CAD faces and areas [m^2] for a 2D pipe.
+
+    Accepts ``named_selections["faces"]`` (single NS name, list of NS names, or
+    list of face IDs), or falls back to the union of any ``evap`` / ``adiab`` /
+    ``cond`` Named Selections. Requires at least 2 valid faces per pipe.
+
+    Returns ``(face_areas, clean_face_ns)`` where ``clean_face_ns[fid]`` is a
+    clean single-face Named Selection name usable by batched ``FieldSummary``
+    with zero modeler edits during iterations.
+    """
+    ns = cfg.get("named_selections") or {}
+    pairs: list[tuple[int, str | None]] = []
+
+    if ns.get("faces") is not None and ns.get("faces") != "" and ns.get("faces") != []:
+        pairs.extend(_resolve_2d_face_spec(ipk, ns["faces"]))
+    else:
+        for sec in ("evap", "adiab", "cond"):
+            raw_sec = ns.get(sec)
+            if raw_sec is None or raw_sec == "" or raw_sec == []:
+                continue
+            try:
+                pairs.extend(_resolve_2d_face_spec(ipk, raw_sec))
+            except ValueError:
+                if sec == "adiab" and bool(cfg.get("_auto_adiab", False)):
+                    continue
+                raise
+
+    ordered_fids: list[int] = []
+    single_ns_by_fid: dict[int, str | None] = {}
+    for fid, s_ns in pairs:
+        if fid not in single_ns_by_fid:
+            ordered_fids.append(fid)
+            single_ns_by_fid[fid] = s_ns
+        elif single_ns_by_fid[fid] is None and s_ns is not None:
+            single_ns_by_fid[fid] = s_ns
+
+    face_areas = _resolve_valid_face_areas(ipk, ordered_fids, hp_name, "2d_faces")
+    if len(face_areas) < 2:
+        raise ValueError(
+            f"{hp_name}: 2D mode requires at least 2 valid heat-exchange CAD faces per pipe "
+            f"(e.g. bottom + top), got {len(face_areas)}. Check named_selections."
+        )
+
+    if claimed_faces is not None:
+        for fid in face_areas:
+            if fid in claimed_faces:
+                raise ValueError(
+                    f"Face ID {fid} is shared by multiple pipes: "
+                    f"{claimed_faces[fid]} and {hp_name}/2d_faces."
+                )
+            claimed_faces[fid] = f"{hp_name}/2d_faces"
+
+    ns_cache = existing_ns if existing_ns is not None else set(_list_named_selections(ipk))
+    clean_face_ns: dict[int, str | None] = {}
+    hp_tok = _sanitize_var_token(hp_name)
+    for fid in face_areas:
+        s_ns = single_ns_by_fid.get(fid)
+        if s_ns:
+            clean_face_ns[fid] = s_ns
+            continue
+        auto_ns = f"_hp_f_{hp_tok}_{fid}"
+        if auto_ns in ns_cache:
+            clean_face_ns[fid] = auto_ns
+        elif create_face_ns:
+            try:
+                _ensure_named_selection(ipk, auto_ns, [fid], existing_ns=ns_cache)
+                clean_face_ns[fid] = auto_ns
+            except Exception as exc:
+                _log(f"  [info] {hp_name}/f{fid}: could not create per-face NS '{auto_ns}' ({exc})")
+                clean_face_ns[fid] = None
+        else:
+            clean_face_ns[fid] = None
+
+    total_mm2 = sum(face_areas.values()) * 1e6
+    _log(
+        f"  {hp_name} (2D): {len(face_areas)} active face(s) {list(face_areas)} "
+        f"(total area={total_mm2:.1f} mm^2)"
+    )
+    return face_areas, clean_face_ns
+
+
 # ---------------------------------------------------------------------------
 # Network resistance assembly & Icepak NetworkObject construction
 # ---------------------------------------------------------------------------
@@ -1008,12 +1247,17 @@ def compute_network_resistances(
     sec_areas: dict[str, dict[int, float]],
     t_eval: float,
 ) -> dict:
-    """Compute the complete set of radial and axial link resistances at ``t_eval``.
+    """Compute the complete set of radial and optional axial link resistances at ``t_eval``.
 
     Shared by both ``build_pipe_network()`` and ``compute_pipe_state()`` so the
     analytical Kirchhoff solver uses the exact same resistor graph pushed to Icepak.
+    All section wick nodes connect directly to a single massless ``Vapor`` node.
+    When ``res.include_axial`` is ``False``, axial wall/wick links are omitted
+    entirely (and an unfaced adiabatic section is skipped to avoid dead-end stubs).
     """
-    has_adiab = res.L_adiab > 0.0
+    adiab_faces = sec_areas.get("Adiab") or {}
+    has_adiab_faces = bool(adiab_faces) and sum(adiab_faces.values()) > 0.0
+    has_adiab = res.L_adiab > 0.0 and (res.include_axial or has_adiab_faces)
     sections = ("Evap", "Adiab", "Cond") if has_adiab else ("Evap", "Cond")
 
     radial: dict[str, dict] = {}
@@ -1042,25 +1286,42 @@ def compute_network_resistances(
             "r_wick_to_vapor": r_wick_to_vapor,
         }
 
-    r_vap_ax = (1e-6, 1e-6) if has_adiab else (1e-6,)
     if res.include_axial:
         rw1, rw2 = res.r_wall_axial(t_eval)
         rk1, rk2 = res.r_wick_axial(t_eval)
-        r_wall_ax = (rw1, rw2) if has_adiab else (rw1 + rw2,)
-        r_wick_ax = (rk1, rk2) if has_adiab else (rk1 + rk2,)
+        r_wall_ax: tuple[float, ...] = (rw1, rw2) if has_adiab else (rw1 + rw2,)
+        r_wick_ax: tuple[float, ...] = (rk1, rk2) if has_adiab else (rk1 + rk2,)
     else:
-        r_wall_ax = (1e12, 1e12) if has_adiab else (1e12,)
-        r_wick_ax = (1e12, 1e12) if has_adiab else (1e12,)
+        r_wall_ax = ()
+        r_wick_ax = ()
 
     return {
         "has_adiab": has_adiab,
+        "include_axial": res.include_axial,
         "sections": sections,
         "radial": radial,
         "axial": {
             "wall": r_wall_ax,
             "wick": r_wick_ax,
-            "vapor": r_vap_ax,
         },
+    }
+
+
+def compute_2d_network_resistances(
+    res: HeatPipe2DResistance,
+    face_areas: dict[int, float],
+    t_eval: float,
+) -> dict:
+    """Compute per-face radial resistances to the single ``Vapor`` node at ``t_eval``."""
+    r_sw = res.r_spec_wall(t_eval)
+    r_sk = res.r_spec_wick(t_eval)
+    r_st = r_sw + r_sk
+    face_links = {fid: r_st / area for fid, area in face_areas.items()}
+    return {
+        "r_spec_wall": r_sw,
+        "r_spec_wick": r_sk,
+        "r_spec_total": r_st,
+        "face_links": face_links,
     }
 
 
@@ -1518,14 +1779,14 @@ def build_pipe_network(
 ):
     """Build and return an unpushed ``NetworkObject`` for one heat pipe.
 
-    3-section, 3-layer node topology (when ``L_adiab > 0``):
+    Single-vapor-node topology with optional axial wall/wick conduction:
 
-        section faces --R_wall/2 (area-split)--> Wall<sec> --(R_wall/2 + R_wick/2)--> Wick<sec> --R_wick/2--> Vapor<sec>
-        axial (wall):  WallEvap  <-R_wall_ax-> WallAdiab  <-R_wall_ax-> WallCond
-        axial (wick):  WickEvap  <-R_wick_ax-> WickAdiab  <-R_wick_ax-> WickCond
-        axial (vapor): VaporEvap <--1e-6-----> VaporAdiab <--1e-6-----> VaporCond
+        section faces --R_wall/2 (area-split)--> Wall<sec> --(R_wall/2 + R_wick/2)--> Wick<sec> --R_wick/2--> Vapor
+        optional axial (wall):  WallEvap <-R_wall_ax-> [WallAdiab <-R_wall_ax->] WallCond
+        optional axial (wick):  WickEvap <-R_wick_ax-> [WickAdiab <-R_wick_ax->] WickCond
 
-    When ``L_adiab == 0``, builds a 2-section (Evap / Cond) network cleanly.
+    When ``include_axial`` is ``False``, axial wall/wick links are omitted
+    completely (pure radial fan into the single massless ``Vapor`` node).
     """
     nr = compute_network_resistances(res, sec_areas, t_eval)
     sections = nr["sections"]
@@ -1540,13 +1801,14 @@ def build_pipe_network(
         for fid in nr["radial"][sec]["face_links"]:
             net.add_face_node(fid, name=f"{hp_name}_{sec}Face_f{fid}", thermal_resistance="NoResistance")
 
-    # ---- internal nodes: wall + wick + vapor per section (floating power) ---
+    # ---- internal nodes: wall + wick per section + single massless vapor node
     for sec in sections:
         net.add_internal_node(f"{hp_name}_Wall{sec}", power="0W")
         net.add_internal_node(f"{hp_name}_Wick{sec}", power="0W")
-        net.add_internal_node(f"{hp_name}_Vapor{sec}", power="0W")
+    vapor_node = f"{hp_name}_Vapor"
+    net.add_internal_node(vapor_node, power="0W")
 
-    # ---- radial links: faces -> wall -> wick -> vapor -----------------------
+    # ---- radial links: faces -> wall -> wick -> single vapor node -----------
     link_values: dict[str, float] = {}
     for sec in sections:
         rad = nr["radial"][sec]
@@ -1570,38 +1832,31 @@ def build_pipe_network(
         lname_kv = f"{hp_name}_R_Wick_Vapor_{sec}"
         net.add_link(
             f"{hp_name}_Wick{sec}",
-            f"{hp_name}_Vapor{sec}",
+            vapor_node,
             f"{rad['r_wick_to_vapor']:.6e}cel_per_w",
             name=lname_kv,
         )
         link_values[lname_kv] = float(rad["r_wick_to_vapor"])
 
-    # ---- axial links: wall, wick, vapor -------------------------------------
-    for idx, (s1, s2) in enumerate(zip(sections, sections[1:])):
-        lname_wa = f"{hp_name}_R_Wall_{s1}_{s2}"
-        net.add_link(
-            f"{hp_name}_Wall{s1}",
-            f"{hp_name}_Wall{s2}",
-            f"{nr['axial']['wall'][idx]:.6e}cel_per_w",
-            name=lname_wa,
-        )
-        link_values[lname_wa] = float(nr["axial"]["wall"][idx])
-        lname_ka = f"{hp_name}_R_Wick_{s1}_{s2}"
-        net.add_link(
-            f"{hp_name}_Wick{s1}",
-            f"{hp_name}_Wick{s2}",
-            f"{nr['axial']['wick'][idx]:.6e}cel_per_w",
-            name=lname_ka,
-        )
-        link_values[lname_ka] = float(nr["axial"]["wick"][idx])
-        lname_va = f"{hp_name}_R_Vapor_{s1}_{s2}"
-        net.add_link(
-            f"{hp_name}_Vapor{s1}",
-            f"{hp_name}_Vapor{s2}",
-            f"{nr['axial']['vapor'][idx]:.6e}cel_per_w",
-            name=lname_va,
-        )
-        link_values[lname_va] = float(nr["axial"]["vapor"][idx])
+    # ---- optional axial conduction links: wall & wick -----------------------
+    if nr["include_axial"]:
+        for idx, (s1, s2) in enumerate(zip(sections, sections[1:])):
+            lname_wa = f"{hp_name}_R_Wall_{s1}_{s2}"
+            net.add_link(
+                f"{hp_name}_Wall{s1}",
+                f"{hp_name}_Wall{s2}",
+                f"{nr['axial']['wall'][idx]:.6e}cel_per_w",
+                name=lname_wa,
+            )
+            link_values[lname_wa] = float(nr["axial"]["wall"][idx])
+            lname_ka = f"{hp_name}_R_Wick_{s1}_{s2}"
+            net.add_link(
+                f"{hp_name}_Wick{s1}",
+                f"{hp_name}_Wick{s2}",
+                f"{nr['axial']['wick'][idx]:.6e}cel_per_w",
+                name=lname_ka,
+            )
+            link_values[lname_ka] = float(nr["axial"]["wick"][idx])
 
     net._hp_link_values = link_values
     return net
@@ -1677,6 +1932,38 @@ def build_empirical_pipe_network(
             name=lname,
         )
         link_values[lname] = float(r_link)
+    net._hp_link_values = link_values
+    return net
+
+
+def build_2d_pipe_network(
+    ipk,
+    hp_name: str,
+    face_areas: dict[int, float],
+    res: HeatPipe2DResistance,
+    t_eval: float,
+):
+    """Build and return an unpushed 2D face-based star ``NetworkObject``.
+
+    Every active CAD face ``fid`` connects independently to the single massless
+    ``<HP>_Vapor`` node with resistance ``R_i = (r''_wall + r''_wick) / A_i``.
+    No faces are pre-labeled as evaporator or condenser — each face's heat flow
+    direction is determined automatically by the CFD solution.
+    """
+    nr = compute_2d_network_resistances(res, face_areas, t_eval)
+    net = ipk.create_network_object(name=hp_name, props={"Nodes": {}, "Links": {}})
+
+    vapor_node = f"{hp_name}_Vapor"
+    net.add_internal_node(vapor_node, power="0W")
+
+    link_values: dict[str, float] = {}
+    for fid, r_link in nr["face_links"].items():
+        fnode = f"{hp_name}_Face_f{fid}"
+        lname = f"{hp_name}_R_Face{fid}_Vapor"
+        net.add_face_node(fid, name=fnode, thermal_resistance="NoResistance")
+        net.add_link(fnode, vapor_node, f"{r_link:.6e}cel_per_w", name=lname)
+        link_values[lname] = float(r_link)
+
     net._hp_link_values = link_values
     return net
 
@@ -1834,6 +2121,84 @@ def read_section_temps(
     return out
 
 
+def read_2d_face_temps(
+    ipk,
+    pipe_face_areas: dict[str, dict[int, float]],
+    setup: str,
+    clean_face_ns_map: dict[str, dict[int, str | None]] | None = None,
+) -> dict[str, dict[int, float | None]]:
+    """Read surface-averaged temperature (K) for EVERY active face of EVERY 2D pipe.
+
+    Uses a single batched ``FieldSummary`` call across all pipes and faces
+    (querying clean per-face Named Selections with zero modeler edits during
+    iterations), falling back to per-face ``evaluate_faces_quantity``.
+    """
+    setup_sweep = _resolve_setup_sweep(ipk, setup)
+    out: dict[str, dict[int, float | None]] = {
+        hp_name: {fid: None for fid in fdict}
+        for hp_name, fdict in pipe_face_areas.items()
+    }
+    tasks: list[tuple[str, int, str | None]] = []
+    for hp_name, fdict in pipe_face_areas.items():
+        pipe_clean = (clean_face_ns_map or {}).get(hp_name, {})
+        for fid in fdict:
+            tasks.append((hp_name, fid, pipe_clean.get(fid)))
+
+    if not tasks:
+        return out
+
+    create_fs = getattr(getattr(ipk, "post", None), "create_field_summary", None)
+    if callable(create_fs):
+        temp_names: list[str] = []
+        try:
+            fs = create_fs()
+            for hp_name, fid, c_ns in tasks:
+                if c_ns:
+                    geom_name = c_ns
+                else:
+                    tname = f"_hp_tmp_{hp_name}_f{fid}"
+                    _create_temp_face_selection(ipk, [fid], tname)
+                    temp_names.append(tname)
+                    geom_name = tname
+                fs.add_calculation("Object", "Surface", geom_name, "Temperature")
+
+            content = fs.get_field_summary_data(setup=setup_sweep)
+            means = content.get("Mean") if isinstance(content, dict) else None
+            if not means or len(means) != len(tasks):
+                raise ValueError(
+                    f"unexpected FieldSummary row count ({0 if not means else len(means)} != {len(tasks)})"
+                )
+            qtys = content.get("Quantity") or []
+            units_col = content.get("Unit") or []
+            for idx, (hp_name, fid, _) in enumerate(tasks):
+                val = float(means[idx])
+                unit = None
+                if idx < len(units_col) and units_col[idx]:
+                    unit = str(units_col[idx])
+                elif idx < len(qtys):
+                    m = re.search(r"\[([^]]*)\]", str(qtys[idx]))
+                    if m:
+                        unit = m.group(1)
+                out[hp_name][fid] = _temp_val_to_kelvin(val, unit)
+            return out
+        except Exception as exc:
+            _log(f"  [info] 2D batch FieldSummary unavailable ({exc}); falling back to per-face evaluation.")
+        finally:
+            if temp_names:
+                oeditor = getattr(ipk, "oeditor", None) or getattr(getattr(ipk, "modeler", None), "oeditor", None)
+                if oeditor is not None:
+                    for tname in temp_names:
+                        try:
+                            oeditor.Delete(["NAME:Selections", "Selections:=", tname])
+                        except Exception:
+                            pass
+
+    # Fallback: per-face evaluate_faces_quantity
+    for hp_name, fid, _ in tasks:
+        out[hp_name][fid] = _mean_face_temp_k(ipk, [fid], setup_sweep, f"{hp_name}/f{fid}")
+    return out
+
+
 def _solve_linear_system(matrix: list[list[float]], rhs: list[float]) -> list[float]:
     """Solve ``A x = b`` via Gaussian elimination with partial pivoting."""
     n = len(rhs)
@@ -1889,7 +2254,8 @@ def compute_pipe_state(
     nr = compute_network_resistances(res, sec_areas, t_ref)
     sections = nr["sections"]
     m = len(sections)
-    n_nodes = 3 * m  # [Wall_0..m-1, Wick_0..m-1, Vapor_0..m-1]
+    v_idx = 2 * m
+    n_nodes = 2 * m + 1  # [Wall_0..m-1, Wick_0..m-1, Vapor]
 
     G = [[0.0] * n_nodes for _ in range(n_nodes)]
     rhs = [0.0] * n_nodes
@@ -1907,7 +2273,6 @@ def compute_pipe_state(
         rad = nr["radial"][sec]
         w_idx = idx
         k_idx = m + idx
-        v_idx = 2 * m + idx
         _stamp_r(w_idx, k_idx, rad["r_wall_to_wick"])
         _stamp_r(k_idx, v_idx, rad["r_wick_to_vapor"])
 
@@ -1922,14 +2287,14 @@ def compute_pipe_state(
         else:
             sec_t_k[sec] = None
 
-    # Axial links
-    for idx in range(m - 1):
-        _stamp_r(idx, idx + 1, nr["axial"]["wall"][idx])
-        _stamp_r(m + idx, m + idx + 1, nr["axial"]["wick"][idx])
-        _stamp_r(2 * m + idx, 2 * m + idx + 1, nr["axial"]["vapor"][idx])
+    # Optional axial wall & wick links
+    if nr["include_axial"]:
+        for idx in range(m - 1):
+            _stamp_r(idx, idx + 1, nr["axial"]["wall"][idx])
+            _stamp_r(m + idx, m + idx + 1, nr["axial"]["wick"][idx])
 
     T_nodes = _solve_linear_system(G, rhs)
-    t_vapor = sum(T_nodes[2 * m + idx] for idx in range(m)) / m
+    t_vapor = T_nodes[v_idx]
 
     evap_idx = sections.index("Evap")
     cond_idx = sections.index("Cond")
@@ -1991,6 +2356,101 @@ def compute_empirical_pipe_state(
     }
 
 
+def compute_2d_pipe_state(
+    face_temps: dict[int, float | None],
+    face_areas: dict[int, float],
+    res: HeatPipe2DResistance,
+    t_ref: float,
+) -> dict:
+    """Solve the exact nodal Kirchhoff balance for a 2D per-face star network.
+
+    For faces ``i`` with measured temperatures ``T_i`` and resistances ``R_i``:
+        G_i = 1 / R_i,   T_vapor = sum(G_i * T_i) / sum(G_i),   Q_i = G_i * (T_i - T_vapor).
+
+    Faces with ``Q_i > 0`` are dynamically classified as evaporating; faces with
+    ``Q_i < 0`` as condensing. Satisfies exact conservation ``Q_evap == Q_cond``.
+    """
+    nr = compute_2d_network_resistances(res, face_areas, t_ref)
+    valid_fids = [
+        fid
+        for fid in face_areas
+        if face_temps.get(fid) is not None and nr["face_links"].get(fid, 0.0) > 0.0
+    ]
+    if len(valid_fids) < 2:
+        return {
+            "T_vapor": t_ref,
+            "T_evap": None,
+            "T_cond": None,
+            "Q_evap": 0.0,
+            "Q_adiab": 0.0,
+            "Q_cond": 0.0,
+            "Q_pipe": 0.0,
+            "R_evap": None,
+            "R_cond": None,
+            "face_states": {},
+            "measured": False,
+        }
+
+    t_by_fid = {fid: to_kelvin(face_temps[fid]) for fid in valid_fids}
+    g_by_fid = {fid: 1.0 / nr["face_links"][fid] for fid in valid_fids}
+    g_sum = sum(g_by_fid.values())
+    t_vapor = sum(g_by_fid[fid] * t_by_fid[fid] for fid in valid_fids) / g_sum
+
+    q_evap = 0.0
+    q_cond = 0.0
+    a_evap = 0.0
+    a_cond = 0.0
+    ta_evap = 0.0
+    ta_cond = 0.0
+    g_evap = 0.0
+    g_cond = 0.0
+    face_states: dict[int, dict] = {}
+
+    for fid in valid_fids:
+        ti = t_by_fid[fid]
+        gi = g_by_fid[fid]
+        ai = face_areas[fid]
+        qi = gi * (ti - t_vapor)
+        if qi >= 0.0:
+            role = "evap"
+            q_evap += qi
+            a_evap += ai
+            ta_evap += ai * ti
+            g_evap += gi
+        else:
+            role = "cond"
+            q_cond += -qi
+            a_cond += ai
+            ta_cond += ai * ti
+            g_cond += gi
+        face_states[fid] = {
+            "T_K": ti,
+            "Q_W": qi,
+            "R_KW": nr["face_links"][fid],
+            "area_m2": ai,
+            "role": role,
+        }
+
+    t_evap = (ta_evap / a_evap) if a_evap > 0.0 else max(t_by_fid.values())
+    t_cond = (ta_cond / a_cond) if a_cond > 0.0 else min(t_by_fid.values())
+    r_evap = (1.0 / g_evap) if g_evap > 0.0 else None
+    r_cond = (1.0 / g_cond) if g_cond > 0.0 else None
+
+    return {
+        "T_vapor": t_vapor,
+        "T_evap": t_evap,
+        "T_cond": t_cond,
+        "Q_evap": q_evap,
+        "Q_adiab": 0.0,
+        "Q_cond": q_cond,
+        "Q_pipe": q_evap,
+        "R_evap": r_evap,
+        "R_cond": r_cond,
+        "face_states": face_states,
+        "measured": True,
+    }
+
+
 def log_csv(path: str, rows: list[dict]) -> None:
     if not rows:
         return
@@ -2029,10 +2489,12 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 def get_calc_mode(cfg: dict) -> str:
-    """Return validated global calculation mode: ``'analytical'`` or ``'empirical'``."""
+    """Return validated global calculation mode: ``'analytical'``, ``'2d'``, or ``'empirical'``."""
     mode = str(cfg.get("mode") or "analytical").strip().lower()
+    if mode in ("2d", "2d_faces", "face_2d", "patch_2d"):
+        return "2d"
     if mode not in ("analytical", "empirical"):
-        raise ValueError(f"Unknown mode {mode!r}; expected 'analytical' or 'empirical'.")
+        raise ValueError(f"Unknown mode {mode!r}; expected 'analytical', '2d', or 'empirical'.")
     return mode
 
 
@@ -2041,13 +2503,15 @@ def normalize_pipe_configs(cfg: dict) -> tuple[dict[str, dict], list[str]]:
 
     Returns ``(active_pipes, disabled_pipes)`` where each entry in
     ``active_pipes`` is a fully resolved pipe config dict ready for
-    ``HeatPipeResistance`` / ``EmpiricalHeatPipeCurve`` and ``resolve_pipe_geometry``.
+    ``HeatPipeResistance`` / ``HeatPipe2DResistance`` / ``EmpiricalHeatPipeCurve``
+    and geometry resolution.
     """
     mode = get_calc_mode(cfg)
     presets = cfg.get("presets") or {}
     defaults = cfg.get("defaults") or {}
     global_init_t = to_kelvin(cfg.get("initial_temperature", 300.0))
     global_pattern = cfg.get("ns_pattern", "NS_{SEC}_{PIPE}")
+    global_2d_pattern = cfg.get("ns_2d_pattern", "NS_{PIPE}")
     raw_global_init_q = cfg.get("initial_power")
     global_init_q: float | None = None
     if raw_global_init_q is not None and str(raw_global_init_q).strip() != "":
@@ -2075,9 +2539,14 @@ def normalize_pipe_configs(cfg: dict) -> tuple[dict[str, dict], list[str]]:
         merged["initial_temperature"] = to_kelvin(merged.get("initial_temperature", global_init_t))
 
         pattern = merged.get("ns_pattern", global_pattern)
+        pattern_2d = merged.get("ns_2d_pattern", global_2d_pattern)
         ns = dict(merged.get("named_selections") or {})
         auto_adiab = False
-        if mode == "empirical":
+        if mode == "2d":
+            has_any_sec = any(ns.get(k) not in (None, "", []) for k in ("faces", "evap", "adiab", "cond"))
+            if not has_any_sec and pattern_2d:
+                ns["faces"] = pattern_2d.format(PIPE=hp_name, pipe=hp_name.lower())
+        elif mode == "empirical":
             ns.pop("adiab", None)
             sections_to_expand = ("evap", "cond")
             raw_pq = merged.get("initial_power", global_init_q)
@@ -2088,19 +2557,26 @@ def normalize_pipe_configs(cfg: dict) -> tuple[dict[str, dict], list[str]]:
                 merged["initial_power"] = pq_val
             else:
                 merged["initial_power"] = None
+            for sec in sections_to_expand:
+                if sec not in ns and pattern:
+                    ns[sec] = pattern.format(
+                        PIPE=hp_name,
+                        pipe=hp_name.lower(),
+                        SEC=sec.upper(),
+                        sec=sec.lower(),
+                    )
         else:
             sections_to_expand = ("evap", "adiab", "cond")
-
-        for sec in sections_to_expand:
-            if sec not in ns and pattern:
-                ns[sec] = pattern.format(
-                    PIPE=hp_name,
-                    pipe=hp_name.lower(),
-                    SEC=sec.upper(),
-                    sec=sec.lower(),
-                )
-                if sec == "adiab":
-                    auto_adiab = True
+            for sec in sections_to_expand:
+                if sec not in ns and pattern:
+                    ns[sec] = pattern.format(
+                        PIPE=hp_name,
+                        pipe=hp_name.lower(),
+                        SEC=sec.upper(),
+                        sec=sec.lower(),
+                    )
+                    if sec == "adiab":
+                        auto_adiab = True
         merged["named_selections"] = ns
         merged["_auto_adiab"] = auto_adiab
         active_pipes[hp_name] = merged
@@ -2431,6 +2907,101 @@ def inspect_and_split_bulk_ns(
         ipk.release_desktop(close_projects=False, close_desktop=False)
 
 
+def split_bulk_2d_named_selections(
+    ipk,
+    faces_ns: str,
+    ns_pattern: str = "NS_{PIPE}",
+    create_ns_in_aedt: bool = True,
+) -> dict:
+    """Split a single bulk Named Selection of active heat-exchange faces by 3D pipe body.
+
+    Ideal for arrays of 2D box heat pipes (e.g. selecting top + bottom faces of all
+    pipes into one ``NS_HP_ALL``). Bodies with fewer than 2 faces are reported in
+    ``incomplete_bodies``.
+    """
+    if not faces_ns or not str(faces_ns).strip():
+        raise ValueError("Bulk active faces Named Selection is required for 2D mode.")
+
+    face_ids = resolve_named_selection_faces(ipk, str(faces_ns).strip())
+    grouped: dict[str, list[int]] = {}
+    for fid in face_ids:
+        obj_name = _get_object_name_by_face_id(ipk, fid)
+        flist = grouped.setdefault(obj_name, [])
+        if fid not in flist:
+            flist.append(fid)
+
+    if not grouped:
+        raise ValueError(f"No faces resolved from bulk Named Selection {faces_ns!r}.")
+
+    complete_faces: dict[str, list[int]] = {}
+    incomplete_bodies: dict[str, list[str]] = {}
+    for obj_name in sorted(grouped, key=_natural_sort_key):
+        fids = grouped[obj_name]
+        if len(fids) < 2:
+            incomplete_bodies[obj_name] = [f"{len(fids)} face (need >= 2)"]
+            continue
+        complete_faces[obj_name] = fids
+
+    if not complete_faces:
+        details = ", ".join(f"{b}({','.join(s)})" for b, s in incomplete_bodies.items())
+        raise ValueError(
+            f"No heat pipe body had at least 2 active faces in {faces_ns!r}. "
+            f"Incomplete bodies found: {details or 'none'}."
+        )
+
+    use_pattern = ns_pattern if ("{PIPE}" in ns_pattern or "{pipe}" in ns_pattern) else "NS_{PIPE}"
+    existing_ns = set(_list_named_selections(ipk))
+    pipes_ns: dict[str, dict[str, str | list[int]]] = {}
+    created_ns: list[str] = []
+
+    for pipe_name, fids in complete_faces.items():
+        if create_ns_in_aedt:
+            target_ns = use_pattern.format(PIPE=pipe_name, pipe=pipe_name.lower())
+            _ensure_named_selection(ipk, target_ns, fids, existing_ns=existing_ns)
+            pipes_ns[pipe_name] = {"faces": target_ns}
+            created_ns.append(target_ns)
+        else:
+            pipes_ns[pipe_name] = {"faces": list(fids)}
+
+    return {
+        "pipes": pipes_ns,
+        "face_counts": {p: {"faces": len(fids)} for p, fids in complete_faces.items()},
+        "incomplete_bodies": incomplete_bodies,
+        "created_ns": created_ns,
+        "named_selections": sorted(existing_ns) if create_ns_in_aedt else _list_named_selections(ipk),
+    }
+
+
+def inspect_and_split_bulk_2d_ns(
+    faces_ns: str,
+    ns_pattern: str = "NS_{PIPE}",
+    create_ns_in_aedt: bool = True,
+    project: str | None = None,
+    design: str | None = None,
+) -> dict:
+    """Attach to the active AEDT Icepak design, split a 2D bulk NS by body, and release handle."""
+    from ansys.aedt.core import Icepak
+
+    ipk = Icepak(
+        project=project,
+        design=design,
+        new_desktop=False,
+        close_on_exit=False,
+    )
+    try:
+        res = split_bulk_2d_named_selections(
+            ipk,
+            faces_ns=faces_ns,
+            ns_pattern=ns_pattern,
+            create_ns_in_aedt=create_ns_in_aedt,
+        )
+        res["project"] = getattr(ipk, "project_name", None) or ""
+        res["design"] = getattr(ipk, "design_name", None) or ""
+        return res
+    finally:
+        ipk.release_desktop(close_projects=False, close_desktop=False)
+
+
 def inspect_active_design(project: str | None = None, design: str | None = None) -> dict:
     """Query the active AEDT Icepak design for setups and Named Selections.
 
@@ -2577,7 +3148,9 @@ def run(
 
         mode = get_calc_mode(cfg)
         bulk_cfg = cfg.get("bulk_named_selections")
-        has_bulk = isinstance(bulk_cfg, dict) and bool(bulk_cfg.get("evap")) and bool(bulk_cfg.get("cond"))
+        has_bulk_2d = mode == "2d" and isinstance(bulk_cfg, dict) and bool(bulk_cfg.get("faces"))
+        has_bulk_1d = mode != "2d" and isinstance(bulk_cfg, dict) and bool(bulk_cfg.get("evap")) and bool(bulk_cfg.get("cond"))
+        has_bulk = has_bulk_2d or has_bulk_1d
         active_pipes, disabled_pipes = ({}, []) if has_bulk else normalize_pipe_configs(cfg)
 
         _log("[attach] connecting to the active Icepak design ...")
@@ -2592,15 +3165,23 @@ def run(
             _warn_if_stale_asol_semaphore(ipk)
 
             if has_bulk:
-                bulk_adiab = None if mode == "empirical" else bulk_cfg.get("adiab")
-                split_res = split_bulk_named_selections(
-                    ipk,
-                    evap_ns=str(bulk_cfg["evap"]),
-                    cond_ns=str(bulk_cfg["cond"]),
-                    adiab_ns=bulk_adiab,
-                    ns_pattern=str(cfg.get("ns_pattern", "NS_{SEC}_{PIPE}")),
-                    create_ns_in_aedt=bool(bulk_cfg.get("create_ns_in_aedt", True)),
-                )
+                if has_bulk_2d:
+                    split_res = split_bulk_2d_named_selections(
+                        ipk,
+                        faces_ns=str(bulk_cfg["faces"]),
+                        ns_pattern=str(cfg.get("ns_2d_pattern", "NS_{PIPE}")),
+                        create_ns_in_aedt=bool(bulk_cfg.get("create_ns_in_aedt", True)),
+                    )
+                else:
+                    bulk_adiab = None if mode == "empirical" else bulk_cfg.get("adiab")
+                    split_res = split_bulk_named_selections(
+                        ipk,
+                        evap_ns=str(bulk_cfg["evap"]),
+                        cond_ns=str(bulk_cfg["cond"]),
+                        adiab_ns=bulk_adiab,
+                        ns_pattern=str(cfg.get("ns_pattern", "NS_{SEC}_{PIPE}")),
+                        create_ns_in_aedt=bool(bulk_cfg.get("create_ns_in_aedt", True)),
+                    )
                 eff_cfg = copy.deepcopy(cfg)
                 pipes_dict = eff_cfg.setdefault("pipes", {})
                 bulk_preset = bulk_cfg.get("preset")
@@ -2614,7 +3195,7 @@ def run(
                         pipes_dict[hp_name] = new_entry
                 if split_res["incomplete_bodies"]:
                     _log(
-                        f"  [warn] bulk NS skipped incomplete bodies (missing evap or cond): "
+                        f"  [warn] bulk NS skipped incomplete bodies: "
                         f"{split_res['incomplete_bodies']}"
                     )
                 _log(
@@ -2649,25 +3230,44 @@ def run(
                 return []
 
             res_models: dict[str, HeatPipeResistance] = {}
+            res_2d_models: dict[str, HeatPipe2DResistance] = {}
             emp_models: dict[str, EmpiricalHeatPipeCurve] = {}
             if mode == "empirical":
                 emp_models = {hp_name: EmpiricalHeatPipeCurve(pcfg) for hp_name, pcfg in active_pipes.items()}
+            elif mode == "2d":
+                res_2d_models = {hp_name: HeatPipe2DResistance(pcfg) for hp_name, pcfg in active_pipes.items()}
             else:
                 res_models = {hp_name: HeatPipeResistance(pcfg) for hp_name, pcfg in active_pipes.items()}
 
             claimed_faces: dict[int, str] = {}
             pipe_faces: dict[str, dict[str, dict[int, float]]] = {}
             clean_ns_map: dict[str, dict[str, str | None]] = {}
-            for hp_name, pcfg in active_pipes.items():
-                sec_areas, c_ns = resolve_pipe_geometry(
-                    ipk,
-                    hp_name,
-                    pcfg,
-                    res=res_models.get(hp_name),
-                    claimed_faces=claimed_faces,
-                )
-                pipe_faces[hp_name] = sec_areas
-                clean_ns_map[hp_name] = c_ns
+            pipe_2d_faces: dict[str, dict[int, float]] = {}
+            clean_2d_ns_map: dict[str, dict[int, str | None]] = {}
+            if mode == "2d":
+                ns_cache = set(_list_named_selections(ipk))
+                for hp_name, pcfg in active_pipes.items():
+                    f_areas, c_fns = resolve_2d_pipe_geometry(
+                        ipk,
+                        hp_name,
+                        pcfg,
+                        claimed_faces=claimed_faces,
+                        create_face_ns=not solve_only,
+                        existing_ns=ns_cache,
+                    )
+                    pipe_2d_faces[hp_name] = f_areas
+                    clean_2d_ns_map[hp_name] = c_fns
+            else:
+                for hp_name, pcfg in active_pipes.items():
+                    sec_areas, c_ns = resolve_pipe_geometry(
+                        ipk,
+                        hp_name,
+                        pcfg,
+                        res=res_models.get(hp_name),
+                        claimed_faces=claimed_faces,
+                    )
+                    pipe_faces[hp_name] = sec_areas
+                    clean_ns_map[hp_name] = c_ns
 
             built_temps: dict[str, float] = {
                 hp_name: float(pcfg["initial_temperature"])
@@ -2712,6 +3312,21 @@ def run(
                             built_r[hp_name] = ((1.0 / g_e) + (1.0 / g_c)) if (g_e > 0.0 and g_c > 0.0) else r_probe
                         else:
                             built_r[hp_name] = r_probe
+                    elif mode == "2d":
+                        t_probe = built_temps[hp_name]
+                        net_probe = build_2d_pipe_network(
+                            ipk, hp_name, pipe_2d_faces[hp_name], res_2d_models[hp_name], t_probe
+                        )
+                        expected_vars = [_make_link_var_name(ln) for ln in net_probe._hp_link_values]
+                        pipe_is_param = bool(existing_vars and expected_vars and all(v in existing_vars for v in expected_vars))
+                        is_parameterized[hp_name] = pipe_is_param
+
+                        raw_meta_t = existing_vars.get(_meta_temp_var_name(hp_name))
+                        if raw_meta_t:
+                            try:
+                                built_temps[hp_name] = to_kelvin(raw_meta_t)
+                            except Exception:
+                                pass
                     else:
                         t_probe = built_temps[hp_name]
                         net_probe = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_probe)
@@ -2757,6 +3372,25 @@ def run(
                             f"  {hp_name} (empirical, {len(curve.points)} pts "
                             f"[{curve.q_min:.1f}..{curve.q_max:.1f} W], Q0={q_init:.1f} W): "
                             f"R_tot={er['R_tot']:.3e} K/W (R_evap={er['R_evap']:.3e}, R_cond={er['R_cond']:.3e})"
+                        )
+                    elif mode == "2d":
+                        t_init = built_temps[hp_name]
+                        net = build_2d_pipe_network(
+                            ipk, hp_name, pipe_2d_faces[hp_name], res_2d_models[hp_name], t_init
+                        )
+                        is_parameterized[hp_name] = _push_pipe_network(
+                            ipk,
+                            net,
+                            meta_var=(_meta_temp_var_name(hp_name), f"{t_init:.6f}kel"),
+                            edit_existing=False,
+                        )
+                        r2d = res_2d_models[hp_name].summary(t_init)
+                        r_vals = list(net._hp_link_values.values())
+                        _log(
+                            f"  {hp_name} ({r2d['shape']}, T0={t_init:.1f} K, {len(r_vals)} faces -> Vapor): "
+                            f"r''_tot={r2d['r_spec_total'] * 1e4:.4f} cm^2*K/W "
+                            f"(k_eff={r2d['k_eff']:.3f} W/mK), "
+                            f"R_face=[{min(r_vals):.3e}..{max(r_vals):.3e}] K/W"
                         )
                     else:
                         t_init = built_temps[hp_name]
@@ -2858,7 +3492,14 @@ def run(
                         _log(f"[iter {it}/{n_iter}] solving {setup_name} (direct solve, mesh preserved)")
                         ipk.analyze_setup(setup_name)
 
-                temps = read_section_temps(ipk, pipe_faces, active_solve_setup, clean_ns_map=clean_ns_map)
+                if mode == "2d":
+                    temps_2d = read_2d_face_temps(
+                        ipk, pipe_2d_faces, active_solve_setup, clean_face_ns_map=clean_2d_ns_map
+                    )
+                    temps = {}
+                else:
+                    temps = read_section_temps(ipk, pipe_faces, active_solve_setup, clean_ns_map=clean_ns_map)
+                    temps_2d = {}
 
                 measured_count = 0
                 all_measured_converged = True
@@ -2940,6 +3581,61 @@ def run(
                         r_evap_log = er["R_evap"]
                         r_cond_log = er["R_cond"]
                         k_eff_log = None
+                    elif mode == "2d":
+                        res_2d = res_2d_models[hp_name]
+                        t_ref = built_temps[hp_name]
+                        state = compute_2d_pipe_state(
+                            temps_2d.get(hp_name, {}), pipe_2d_faces[hp_name], res_2d, t_ref
+                        )
+                        t_e = state["T_evap"]
+                        t_a = None
+                        t_c = state["T_cond"]
+                        t_vapor = state["T_vapor"]
+                        q_evap = state["Q_evap"]
+                        q_adiab = 0.0
+                        q_cond = state["Q_cond"]
+                        measured = state["measured"]
+
+                        if not measured:
+                            dT_val = None
+                            dQ_val = None
+                            pipe_converged = False
+                            t_next = t_ref
+                        else:
+                            measured_count += 1
+                            if prev is not None and prev.get("measured"):
+                                dT_val = abs(t_vapor - prev["T_vapor"])
+                                dQ_val = max(abs(q_evap - prev["Q_evap"]), abs(q_cond - prev["Q_cond"]))
+                                pipe_converged = (dT_val < dT_tol) and (dQ_val < dQ_tol)
+                                t_base = prev["T_eval_next"]
+                            else:
+                                dT_val = abs(t_vapor - t_ref)
+                                dQ_val = None
+                                pipe_converged = False
+                                t_base = t_ref
+                            all_measured_converged = all_measured_converged and pipe_converged
+                            t_next = relaxation * t_vapor + (1.0 - relaxation) * t_base
+                            next_eval_temps[hp_name] = t_next
+
+                        prev_state[hp_name] = {
+                            "T_evap": t_e,
+                            "T_adiab": None,
+                            "T_cond": t_c,
+                            "T_vapor": t_vapor,
+                            "Q_evap": q_evap,
+                            "Q_adiab": 0.0,
+                            "Q_cond": q_cond,
+                            "R_evap": state["R_evap"],
+                            "R_cond": state["R_cond"],
+                            "face_states": state["face_states"],
+                            "T_eval_next": t_next,
+                            "measured": measured,
+                            "converged": pipe_converged,
+                        }
+                        r2d = res_2d.summary(t_vapor)
+                        r_evap_log = state["R_evap"]
+                        r_cond_log = state["R_cond"]
+                        k_eff_log = r2d["k_eff"]
                     else:
                         res = res_models[hp_name]
                         t_ref = built_temps[hp_name]
@@ -3021,6 +3717,17 @@ def run(
                             f"  {hp_name}: T_evap={t_e_str}, T_cond={t_c_str}, T_core={t_vapor:.2f} K, "
                             f"Q={q_evap:.2f} W, R_tot={built_r[hp_name]:.4e} K/W "
                             f"(dT={dt_str}, dQ={dq_str})"
+                        )
+                    elif mode == "2d":
+                        fstates = prev_state[hp_name].get("face_states") or {}
+                        f_brief = ", ".join(
+                            f"f{fid}({fs['Q_W']:+.2f}W,{fs['T_K']:.1f}K)"
+                            for fid, fs in fstates.items()
+                        )
+                        _log(
+                            f"  {hp_name} (2D): T_evap={t_e_str}, T_cond={t_c_str}, T_vapor={t_vapor:.2f} K, "
+                            f"Q={q_evap:.2f} W (dT={dt_str}, dQ={dq_str})"
+                            + (f" [{f_brief}]" if f_brief else "")
                         )
                     else:
                         _log(
@@ -3137,7 +3844,12 @@ def run(
                         rebuilt_bnds = []
                         any_boundary_edited = False
                         for hp_name, t_next in to_rebuild:
-                            net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
+                            if mode == "2d":
+                                net = build_2d_pipe_network(
+                                    ipk, hp_name, pipe_2d_faces[hp_name], res_2d_models[hp_name], t_next
+                                )
+                            else:
+                                net = build_pipe_network(ipk, hp_name, pipe_faces[hp_name], res_models[hp_name], t_next)
                             now_param, bnd_edited = _update_pipe_network(
                                 ipk,
                                 hp_name,
@@ -3211,6 +3923,16 @@ def run(
                     r_kax_val = None
                     k_eff_val = None
                     q_max_val: float | None = curve.q_max
+                elif mode == "2d":
+                    over_qmax = False
+                    q_max_val = None
+                    r2d = res_2d_models[hp_name].summary(t_v)
+                    shape_val = r2d["shape"]
+                    r_evap_val = st.get("R_evap")
+                    r_cond_val = st.get("R_cond")
+                    r_wax_val = None
+                    r_kax_val = None
+                    k_eff_val = r2d["k_eff"]
                 else:
                     over_qmax = False
                     q_max_val = None
