@@ -527,6 +527,8 @@ def prepare_continuation_setup(
                 "Include Temperature": True,
                 "Include Flow": True,
                 "Frozen Flow Simulation": False,
+                "Convergence Criteria - Flow": "1e-04", 
+                "Convergence Criteria - Energy": "1e-10"
             }
 
         get_setup_fn = getattr(ipk, "get_setup", None)
