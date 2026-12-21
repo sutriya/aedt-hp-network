@@ -37,6 +37,13 @@ class SolverTab:
         self._var_rebuild_dT_min = tk.StringVar(value="0.05")
         self._var_continue_prev = tk.BooleanVar(value=True)
         self._var_frozen_flow = tk.BooleanVar(value=True)
+        self._var_conv_copy_base = tk.BooleanVar(value=True)
+        self._var_conv_flow = tk.StringVar(value="")
+        self._var_conv_energy = tk.StringVar(value="")
+        self._var_conv_tke = tk.StringVar(value="")
+        self._var_conv_tdr = tk.StringVar(value="")
+        self._var_conv_sdr = tk.StringVar(value="")
+        self._var_conv_do = tk.StringVar(value="")
         self._var_out_log = tk.StringVar(value="results/iter_log.csv")
         self._var_out_summary = tk.StringVar(value="results/pipes_summary.csv")
         self._var_save_project = tk.BooleanVar(value=False)
@@ -144,8 +151,38 @@ class SolverTab:
             command=self._on_frozen_flow_toggled,
         ).grid(row=len(conv_fields) + 1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
+        grp_iter = ttk.LabelFrame(
+            self._parent,
+            text="Iteration Setup Convergence Criteria",
+            style="PyAEDT.TLabelframe",
+            padding=10,
+        )
+        grp_iter.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(0, 10))
+        grp_iter.grid_columnconfigure(1, weight=1)
+
+        iter_fields = [
+            ("Flow:", self._var_conv_flow),
+            ("Energy:", self._var_conv_energy),
+            ("Turbulent Kinetic Energy:", self._var_conv_tke),
+            ("Turbulent Dissipation Rate:", self._var_conv_tdr),
+            ("Specific Dissipation Rate:", self._var_conv_sdr),
+            ("Discrete Ordinates:", self._var_conv_do),
+        ]
+        for idx, (label, var) in enumerate(iter_fields):
+            ttk.Label(grp_iter, text=label, style="PyAEDT.TLabel").grid(row=idx, column=0, sticky="w", pady=3)
+            ttk.Entry(grp_iter, textvariable=var, style="PyAEDT.TEntry").grid(
+                row=idx, column=1, sticky="ew", padx=(8, 0), pady=3
+            )
+
+        ttk.Checkbutton(
+            grp_iter,
+            text="Copy criteria from base setup (blank = inherited from base)",
+            variable=self._var_conv_copy_base,
+            style="PyAEDT.TCheckbutton",
+        ).grid(row=len(iter_fields), column=0, columnspan=2, sticky="w", pady=(6, 0))
+
         grp_out = ttk.LabelFrame(self._parent, text="CSV Outputs", style="PyAEDT.TLabelframe", padding=10)
-        grp_out.grid(row=1, column=0, columnspan=2, sticky="ew")
+        grp_out.grid(row=2, column=0, columnspan=2, sticky="ew")
         grp_out.grid_columnconfigure(1, weight=1)
 
         ttk.Label(grp_out, text="Iteration Log CSV:", style="PyAEDT.TLabel").grid(row=0, column=0, sticky="w", pady=4)
@@ -178,6 +215,12 @@ class SolverTab:
             self._var_continue_prev.set(cont)
             self._var_frozen_flow.set(frozen)
 
+            iter_conv = conv.get("iter_setup_convergence") or {}
+            self._var_conv_copy_base.set(bool(iter_conv.get("copy_from_base", True)))
+            conv_crit = iter_conv.get("criteria") or {}
+            for short, var in self._convergence_criteria_vars():
+                var.set(str(conv_crit.get(short) or ""))
+
             out = cfg.get("output") or {}
             self._var_out_log.set(str(out.get("log", "results/iter_log.csv")))
             self._var_out_summary.set(str(out.get("summary", "results/pipes_summary.csv")))
@@ -208,10 +251,28 @@ class SolverTab:
         conv["continue_from_previous"] = cont
         conv["frozen_flow"] = frozen
 
+        iter_conv = conv.setdefault("iter_setup_convergence", {})
+        iter_conv["copy_from_base"] = bool(self._var_conv_copy_base.get())
+        conv_crit = iter_conv.setdefault("criteria", {})
+        for short, var in self._convergence_criteria_vars():
+            txt = var.get().strip()
+            conv_crit[short] = txt or None
+
         out = cfg.setdefault("output", {})
         out["log"] = self._var_out_log.get().strip() or "results/iter_log.csv"
         out["summary"] = self._var_out_summary.get().strip() or "results/pipes_summary.csv"
         cfg["save_project"] = bool(self._var_save_project.get())
+
+    def _convergence_criteria_vars(self) -> list[tuple[str, tk.StringVar]]:
+        """Short AEDT criterion names paired with their Tk entry variables."""
+        return [
+            ("Flow", self._var_conv_flow),
+            ("Energy", self._var_conv_energy),
+            ("Turbulent Kinetic Energy", self._var_conv_tke),
+            ("Turbulent Dissipation Rate", self._var_conv_tdr),
+            ("Specific Dissipation Rate", self._var_conv_sdr),
+            ("Discrete Ordinates", self._var_conv_do),
+        ]
 
     def set_aedt_setups(self, setups: list[str]) -> None:
         self._cb_setup["values"] = setups

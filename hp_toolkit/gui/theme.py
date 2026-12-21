@@ -487,6 +487,17 @@ def default_config() -> dict[str, Any]:
             "dQ_tol": 1.0,
             "relaxation": 1.0,
             "rebuild_dT_min": 0.05,
+            "iter_setup_convergence": {
+                "copy_from_base": True,
+                "criteria": {
+                    "Flow": None,
+                    "Energy": None,
+                    "Turbulent Kinetic Energy": None,
+                    "Turbulent Dissipation Rate": None,
+                    "Specific Dissipation Rate": None,
+                    "Discrete Ordinates": None,
+                },
+            },
         },
         "output": {
             "log": "results/iter_log.csv",

@@ -488,8 +488,16 @@ def prepare_continuation_setup(
     iter_setup_name: str,
     baseline_params: dict[str, str],
     frozen_flow: bool,
+    setup_convergence: dict | None = None,
 ) -> tuple[bool, bool]:
-    """Create and configure ``iter_setup_name`` cloned from ``base_setup_name``."""
+    """Create and configure ``iter_setup_name`` cloned from ``base_setup_name``.
+
+    ``setup_convergence`` follows ``convergence.iter_setup_convergence`` from the
+    config: ``copy_from_base`` decides whether solver convergence criteria are
+    copied from the base setup via the OO API (default), and ``criteria`` maps
+    short names (``Flow``, ``Energy``, ...) to values that override the copied set.
+    With ``copy_from_base: false`` the given criteria are applied as constants.
+    """
     oanalysis = getattr(ipk, "oanalysis", None)
     if oanalysis is None:
         return False, False
@@ -527,8 +535,6 @@ def prepare_continuation_setup(
                 "Include Temperature": True,
                 "Include Flow": True,
                 "Frozen Flow Simulation": False,
-                "Convergence Criteria - Flow": "1e-04", 
-                "Convergence Criteria - Energy": "1e-10"
             }
 
         get_setup_fn = getattr(ipk, "get_setup", None)
@@ -541,18 +547,48 @@ def prepare_continuation_setup(
             except Exception:
                 pass
 
+        # ---- Solver convergence criteria for the iteration setup ----
+        # These must not be silently overwritten by the template defaults below
+        # (the base setup may use custom criteria). Resolution order:
+        #   1. copy_from_base (default): read every "Convergence Criteria - *"
+        #      name off the base setup via the OO API, unconditionally —
+        #      not only the names that happen to already sit in props_dict;
+        #   2. config overrides from convergence.iter_setup_convergence.criteria
+        #      (short names "Flow", "Energy", ... or full AEDT names) win;
+        #   3. if nothing at all is configured, fall back to copying from base.
+        conv_cfg = dict(setup_convergence or {})
+        conv_overrides: dict[str, Any] = {}
+        for key, val in (conv_cfg.get("criteria") or {}).items():
+            if val is not None:
+                conv_overrides[str(key)] = val
+        copy_from_base = bool(conv_cfg.get("copy_from_base", True))
+        if not copy_from_base and not conv_overrides:
+            copy_from_base = True
+
         get_oo_props = getattr(ipk, "get_oo_properties", None)
         get_oo_val = getattr(ipk, "get_oo_property_value", None)
-        if callable(get_oo_props) and callable(get_oo_val):
+        conv_values: dict[str, Any] = {}
+        if copy_from_base and callable(get_oo_props) and callable(get_oo_val):
             try:
                 an_oo = _get_existing_design_child(ipk, "Analysis")
                 if an_oo is not None:
                     oo_prop_names = list(get_oo_props(an_oo, base_setup_name) or [])
                     for pname in oo_prop_names:
-                        if pname in props_dict:
-                            props_dict[pname] = get_oo_val(an_oo, base_setup_name, pname)
+                        pname_s = str(pname)
+                        if pname_s.startswith("Convergence Criteria"):
+                            val = get_oo_val(an_oo, base_setup_name, pname)
+                            if val is not None:
+                                conv_values[pname_s] = val
             except Exception:
                 pass
+
+        for key in list(props_dict):
+            if str(key).startswith("Convergence Criteria"):
+                props_dict.pop(key)
+        props_dict.update(conv_values)
+        for key, val in conv_overrides.items():
+            full_name = key if key.startswith("Convergence Criteria") else f"Convergence Criteria - {key}"
+            props_dict[full_name] = str(val)
 
         for strip_key in ("ID", "SetupType", "Name", "NextUniqueID", "MoveBackwards"):
             props_dict.pop(strip_key, None)

@@ -900,7 +900,12 @@ def _run_with_ipk(
         else:
             if not iter_setup_ready:
                 ok_prep, eff_frozen = prepare_continuation_setup(
-                    ipk, setup_name, iter_setup_name, baseline_params, frozen_flow=frozen_flow
+                    ipk,
+                    setup_name,
+                    iter_setup_name,
+                    baseline_params,
+                    frozen_flow=frozen_flow,
+                    setup_convergence=conv.get("iter_setup_convergence") or {},
                 )
                 if ok_prep:
                     iter_setup_ready = True

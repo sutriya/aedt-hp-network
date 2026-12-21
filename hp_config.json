@@ -16,7 +16,18 @@
     "relaxation": 1.0,
     "rebuild_dT_min": 0.05,
     "continue_from_previous": true,
-    "frozen_flow": true
+    "frozen_flow": true,
+    "iter_setup_convergence": {
+      "copy_from_base": true,
+      "criteria": {
+        "Flow": null,
+        "Energy": null,
+        "Turbulent Kinetic Energy": null,
+        "Turbulent Dissipation Rate": null,
+        "Specific Dissipation Rate": null,
+        "Discrete Ordinates": null
+      }
+    }
   },
 
   "output": {

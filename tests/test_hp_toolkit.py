@@ -14,7 +14,7 @@ import unittest
 
 import hp_network as hp_solver
 from hp_toolkit.aedt_cad import split_bulk_2d_named_selections, split_bulk_named_selections
-from hp_toolkit.aedt_icepak import boundary_exists
+from hp_toolkit.aedt_icepak import boundary_exists, prepare_continuation_setup
 from hp_toolkit.config import (
     discover_pipes_from_named_selections,
     get_calc_mode,
@@ -127,6 +127,37 @@ class _MockBoundaryModule:
             self._boundaries.pop(name, None)
 
 
+class _MockAnalysisModule:
+    """Minimal ``oanalysis`` stub: Copy/Paste/Rename/Edit of setups backed by ``ipk.setup_names``."""
+
+    def __init__(self, ipk: "_MockIcepak") -> None:
+        self._ipk = ipk
+        self._copied: str | None = None
+        self.edited_setup: str | None = None
+        self.last_edit_args: list | None = None
+
+    def CopySetup(self, name: str) -> None:
+        self._copied = name
+
+    def PasteSetup(self) -> str:
+        pasted = f"{self._copied}_Copy"
+        self._ipk.setup_names.append(pasted)
+        return pasted
+
+    def RenameSetup(self, old: str, new: str) -> None:
+        if old in self._ipk.setup_names:
+            self._ipk.setup_names[self._ipk.setup_names.index(old)] = new
+
+    def EditSetup(self, name: str, args: list) -> None:
+        self.edited_setup = name
+        self.last_edit_args = args
+
+    def DeleteSetups(self, names: list[str]) -> None:
+        for name in list(names):
+            if name in self._ipk.setup_names:
+                self._ipk.setup_names.remove(name)
+
+
 class _MockIcepak:
     """Deterministic in-memory Icepak stub supporting 1D, 2D, and empirical coupled runs."""
 
@@ -147,8 +178,35 @@ class _MockIcepak:
         self._design_vars: dict[str, str] = {}
         self._boundaries: dict[str, _MockNetworkObj] = {}
         self.oboundary = _MockBoundaryModule(self._boundaries)
+        self.oanalysis = _MockAnalysisModule(self)
+        self.odesign = object()
+        self._oo_analysis = object()
+        self._oo_props: dict[str, dict[str, str]] = {}
         self._temp_c_by_ns = dict(temp_c_by_ns)
         self._solve_count = 0
+
+    def set_oo_props(self, setup: str, props: dict[str, str]) -> None:
+        self._oo_props[setup] = dict(props)
+
+    def get_oo_name(self, obj: object) -> list[str]:
+        if obj is self.odesign:
+            return ["Analysis"]
+        return []
+
+    def get_oo_object(self, obj: object, name: str) -> object:
+        if obj is self.odesign and name == "Analysis":
+            return self._oo_analysis
+        raise RuntimeError(f"{name} is not a child name of test.")
+
+    def get_oo_properties(self, aedt_object: object, object_name: str) -> list[str]:
+        if aedt_object is self._oo_analysis and object_name in self._oo_props:
+            return list(self._oo_props[object_name].keys())
+        return []
+
+    def get_oo_property_value(self, aedt_object: object, object_name: str, prop_name: str):
+        if aedt_object is self._oo_analysis and object_name in self._oo_props:
+            return self._oo_props[object_name].get(prop_name)
+        return None
 
     def register_boundary(self, name: str, obj: _MockNetworkObj) -> None:
         self._boundaries[name] = obj
@@ -412,6 +470,103 @@ class TestCoupledRunner(unittest.TestCase):
             self.assertAlmostEqual(
                 rows_emp[0]["Q_evap_W"] + rows_emp[0]["Q_adiab_W"], rows_emp[0]["Q_cond_W"], places=6
             )
+
+
+class TestContinuationSetup(unittest.TestCase):
+    def _mk_ipk(self) -> _MockIcepak:
+        return _MockIcepak(
+            ns_faces={"NS_EVAP_HP1": [1], "NS_ADIAB_HP1": [2], "NS_COND_HP1": [3]},
+            face_areas_mm2={1: 3200.0, 2: 4800.0, 3: 3200.0},
+            face_bodies={1: "HP1", 2: "HP1", 3: "HP1"},
+            temp_c_by_ns={},
+        )
+
+    def _edit_args_str(self, ipk: _MockIcepak) -> str:
+        self.assertIsNotNone(ipk.oanalysis.last_edit_args)
+        return repr(ipk.oanalysis.last_edit_args)
+
+    def test_criteria_from_config_without_base_copy(self) -> None:
+        ipk = self._mk_ipk()
+        ok, frozen = prepare_continuation_setup(
+            ipk,
+            "Setup1",
+            "Setup1_HP_Iter",
+            {},
+            frozen_flow=True,
+            setup_convergence={
+                "copy_from_base": False,
+                "criteria": {"Flow": "1e-05", "Energy": "1e-09"},
+            },
+        )
+        self.assertTrue(ok)
+        self.assertTrue(frozen)
+        args_str = self._edit_args_str(ipk)
+        self.assertIn("Convergence Criteria - Flow", args_str)
+        self.assertIn("1e-05", args_str)
+        self.assertIn("Convergence Criteria - Energy", args_str)
+        self.assertIn("1e-09", args_str)
+
+    def test_criteria_copied_from_base_when_unconfigured(self) -> None:
+        ipk = self._mk_ipk()
+        ipk.set_oo_props(
+            "Setup1",
+            {
+                "Convergence Criteria - Flow": "0.0005",
+                "Convergence Criteria - Energy": "1e-08",
+                "Convergence Criteria - Turbulent Kinetic Energy": "0.001",
+            },
+        )
+        ok, frozen = prepare_continuation_setup(ipk, "Setup1", "Setup1_HP_Iter", {}, frozen_flow=True)
+        self.assertTrue(ok)
+        self.assertTrue(frozen)
+        args_str = self._edit_args_str(ipk)
+        self.assertIn("Convergence Criteria - Flow", args_str)
+        self.assertIn("0.0005", args_str)
+        self.assertIn("Convergence Criteria - Energy", args_str)
+        self.assertIn("1e-08", args_str)
+        self.assertIn("Convergence Criteria - Turbulent Kinetic Energy", args_str)
+
+    def test_config_overrides_base_copy(self) -> None:
+        ipk = self._mk_ipk()
+        ipk.set_oo_props(
+            "Setup1",
+            {
+                "Convergence Criteria - Flow": "0.0005",
+                "Convergence Criteria - Energy": "1e-08",
+            },
+        )
+        ok, frozen = prepare_continuation_setup(
+            ipk,
+            "Setup1",
+            "Setup1_HP_Iter",
+            {},
+            frozen_flow=True,
+            setup_convergence={"copy_from_base": True, "criteria": {"Energy": "2e-09"}},
+        )
+        self.assertTrue(ok)
+        self.assertTrue(frozen)
+        args_str = self._edit_args_str(ipk)
+        self.assertIn("Convergence Criteria - Flow", args_str)
+        self.assertIn("0.0005", args_str)
+        self.assertIn("Convergence Criteria - Energy", args_str)
+        self.assertIn("2e-09", args_str)
+        self.assertNotIn("1e-08", args_str)
+
+    def test_empty_config_falls_back_to_base_copy(self) -> None:
+        ipk = self._mk_ipk()
+        ipk.set_oo_props("Setup1", {"Convergence Criteria - Flow": "0.0005"})
+        ok, _ = prepare_continuation_setup(
+            ipk,
+            "Setup1",
+            "Setup1_HP_Iter",
+            {},
+            frozen_flow=False,
+            setup_convergence={"copy_from_base": False},
+        )
+        self.assertTrue(ok)
+        args_str = self._edit_args_str(ipk)
+        self.assertIn("Convergence Criteria - Flow", args_str)
+        self.assertIn("0.0005", args_str)
 
 
 class TestGUISmoke(unittest.TestCase):
