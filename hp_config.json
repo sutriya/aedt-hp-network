@@ -20,6 +20,7 @@
     "iter_setup_convergence": {
       "copy_from_base": true,
       "criteria": {
+        "Max Iterations": null,
         "Flow": null,
         "Energy": null,
         "Turbulent Kinetic Energy": null,

@@ -38,6 +38,7 @@ class SolverTab:
         self._var_continue_prev = tk.BooleanVar(value=True)
         self._var_frozen_flow = tk.BooleanVar(value=True)
         self._var_conv_copy_base = tk.BooleanVar(value=True)
+        self._var_conv_max_iter = tk.StringVar(value="")
         self._var_conv_flow = tk.StringVar(value="")
         self._var_conv_energy = tk.StringVar(value="")
         self._var_conv_tke = tk.StringVar(value="")
@@ -161,6 +162,7 @@ class SolverTab:
         grp_iter.grid_columnconfigure(1, weight=1)
 
         iter_fields = [
+            ("Max Iterations:", self._var_conv_max_iter),
             ("Flow:", self._var_conv_flow),
             ("Energy:", self._var_conv_energy),
             ("Turbulent Kinetic Energy:", self._var_conv_tke),
@@ -266,6 +268,7 @@ class SolverTab:
     def _convergence_criteria_vars(self) -> list[tuple[str, tk.StringVar]]:
         """Short AEDT criterion names paired with their Tk entry variables."""
         return [
+            ("Max Iterations", self._var_conv_max_iter),
             ("Flow", self._var_conv_flow),
             ("Energy", self._var_conv_energy),
             ("Turbulent Kinetic Energy", self._var_conv_tke),

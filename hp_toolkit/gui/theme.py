@@ -490,6 +490,7 @@ def default_config() -> dict[str, Any]:
             "iter_setup_convergence": {
                 "copy_from_base": True,
                 "criteria": {
+                    "Max Iterations": None,
                     "Flow": None,
                     "Energy": None,
                     "Turbulent Kinetic Energy": None,

@@ -495,7 +495,7 @@ class TestContinuationSetup(unittest.TestCase):
             frozen_flow=True,
             setup_convergence={
                 "copy_from_base": False,
-                "criteria": {"Flow": "1e-05", "Energy": "1e-09"},
+                "criteria": {"Flow": "1e-05", "Energy": "1e-09", "Max Iterations": "400"},
             },
         )
         self.assertTrue(ok)
@@ -505,6 +505,8 @@ class TestContinuationSetup(unittest.TestCase):
         self.assertIn("1e-05", args_str)
         self.assertIn("Convergence Criteria - Energy", args_str)
         self.assertIn("1e-09", args_str)
+        self.assertIn("Convergence Criteria - Max Iterations", args_str)
+        self.assertIn("400", args_str)
 
     def test_criteria_copied_from_base_when_unconfigured(self) -> None:
         ipk = self._mk_ipk()
