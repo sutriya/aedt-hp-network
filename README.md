@@ -289,7 +289,7 @@ $$W = H = 2 r_{\text{wall,out}}, \qquad r_c = r_{\text{wall,out}}, \qquad t_{\te
   - `frozen_flow` — если `true` (по умолчанию), включает `Frozen Flow Simulation` (решение только уравнения энергии) на итерациях `2..N`, если в базовом сетапе включён расчёт течения.
   - `iter_setup_convergence` — критерии сходимости солвера для итерационного сетапа `<Setup>_HP_Iter` (задаются в GUI на вкладке «Solver & Output»):
     - `copy_from_base` — если `true` (по умолчанию), все критерии `Convergence Criteria - *` сначала копируются из базового сетапа через OO API (это чинит потерю невязок: раньше их затирали дефолты шаблона);
-    - `criteria` — переопределения по коротким именам (`Flow`, `Energy`, `Turbulent Kinetic Energy`, `Turbulent Dissipation Rate`, `Specific Dissipation Rate`, `Discrete Ordinates`); `null` — не переопределять. При `copy_from_base: false` заданные здесь критерии применяются как постоянные, остальные наследуются из скопированного базового сетапа.
+    - `criteria` — переопределения по коротким именам (`Max Iterations` — целое число итераций солвера Icepak, а также невязки `Flow`, `Energy`, `Turbulent Kinetic Energy`, `Turbulent Dissipation Rate`, `Specific Dissipation Rate`, `Discrete Ordinates`); `null` — не переопределять. При `copy_from_base: false` заданные здесь критерии применяются как постоянные, остальные наследуются из скопированного базового сетапа.
 - `presets` / `defaults` — переиспользуемые шаблоны, объединяемые с каждой трубой в `pipes`.
 - `pipes.<name>.enabled` — если `false`, труба пропускается, а существующее ГУ `Network` с таким именем удаляется из проекта Icepak.
 

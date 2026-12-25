@@ -482,6 +482,27 @@ def _resolve_setup_sweep(ipk, setup: str) -> str:
     return f"{setup} : {ipk.solution_type}"
 
 
+_INT_CONVERGENCE_KEYS = frozenset({"Convergence Criteria - Max Iterations"})
+
+
+def _coerce_convergence_criterion(full_name: str, val: Any) -> Any:
+    """Coerce an AEDT convergence criterion to the type expected by ``EditSetup``."""
+    if full_name in _INT_CONVERGENCE_KEYS:
+        if isinstance(val, bool):
+            log(f"  [warn] ignoring invalid integer criterion '{full_name}': {val!r}")
+            return None
+        try:
+            parsed = int(float(str(val).strip()))
+        except (TypeError, ValueError):
+            log(f"  [warn] ignoring invalid integer criterion '{full_name}': {val!r}")
+            return None
+        if parsed <= 0:
+            log(f"  [warn] ignoring non-positive criterion '{full_name}': {parsed}")
+            return None
+        return parsed
+    return str(val).strip()
+
+
 def prepare_continuation_setup(
     ipk,
     base_setup_name: str,
@@ -494,9 +515,10 @@ def prepare_continuation_setup(
 
     ``setup_convergence`` follows ``convergence.iter_setup_convergence`` from the
     config: ``copy_from_base`` decides whether solver convergence criteria are
-    copied from the base setup via the OO API (default), and ``criteria`` maps
-    short names (``Flow``, ``Energy``, ...) to values that override the copied set.
-    With ``copy_from_base: false`` the given criteria are applied as constants.
+    copied from the base setup (default), and ``criteria`` maps short names
+    (``Max Iterations``, ``Flow``, ``Energy``, ...) to values that override the
+    copied set. With ``copy_from_base: false`` the given criteria are applied as
+    constants while non-convergence settings are still synced from the base setup.
     """
     oanalysis = getattr(ipk, "oanalysis", None)
     if oanalysis is None:
@@ -537,29 +559,44 @@ def prepare_continuation_setup(
                 "Frozen Flow Simulation": False,
             }
 
+        # Strip template convergence defaults immediately so they never overwrite
+        # the pasted base setup's actual residuals or Max Iterations.
+        for key in list(props_dict):
+            if str(key).startswith("Convergence Criteria"):
+                props_dict.pop(key)
+
+        base_conv_values: dict[str, Any] = {}
         get_setup_fn = getattr(ipk, "get_setup", None)
         if callable(get_setup_fn):
             try:
                 base_obj = get_setup_fn(base_setup_name)
                 raw_props = getattr(base_obj, "props", None)
                 if raw_props:
-                    props_dict.update(copy.deepcopy(dict(raw_props)))
+                    for key, val in copy.deepcopy(dict(raw_props)).items():
+                        key_s = str(key)
+                        if key_s.startswith("Convergence Criteria"):
+                            if val is not None and str(val).strip() != "":
+                                base_conv_values[key_s] = val
+                        else:
+                            props_dict[key] = val
             except Exception:
                 pass
 
         # ---- Solver convergence criteria for the iteration setup ----
-        # These must not be silently overwritten by the template defaults below
-        # (the base setup may use custom criteria). Resolution order:
-        #   1. copy_from_base (default): read every "Convergence Criteria - *"
-        #      name off the base setup via the OO API, unconditionally —
-        #      not only the names that happen to already sit in props_dict;
-        #   2. config overrides from convergence.iter_setup_convergence.criteria
-        #      (short names "Flow", "Energy", ... or full AEDT names) win;
-        #   3. if nothing at all is configured, fall back to copying from base.
+        # Resolution order:
+        #   1. Non-convergence OO properties of base_setup_name are ALWAYS synced
+        #      into props_dict so turbulence, gravity, radiation, relaxation, etc.
+        #      are never reset to template defaults.
+        #   2. copy_from_base (default): read every "Convergence Criteria - *"
+        #      from base_setup_name (OO API with base_obj.props as fallback).
+        #   3. Non-empty overrides from convergence.iter_setup_convergence.criteria
+        #      win; Max Iterations is coerced to int as expected by AEDT EditSetup.
+        #   4. If copy_from_base is false and no overrides are set, fall back to
+        #      copying from the base setup.
         conv_cfg = dict(setup_convergence or {})
         conv_overrides: dict[str, Any] = {}
         for key, val in (conv_cfg.get("criteria") or {}).items():
-            if val is not None:
+            if val is not None and str(val).strip() != "":
                 conv_overrides[str(key)] = val
         copy_from_base = bool(conv_cfg.get("copy_from_base", True))
         if not copy_from_base and not conv_overrides:
@@ -567,8 +604,7 @@ def prepare_continuation_setup(
 
         get_oo_props = getattr(ipk, "get_oo_properties", None)
         get_oo_val = getattr(ipk, "get_oo_property_value", None)
-        conv_values: dict[str, Any] = {}
-        if copy_from_base and callable(get_oo_props) and callable(get_oo_val):
+        if callable(get_oo_props) and callable(get_oo_val):
             try:
                 an_oo = _get_existing_design_child(ipk, "Analysis")
                 if an_oo is not None:
@@ -576,19 +612,27 @@ def prepare_continuation_setup(
                     for pname in oo_prop_names:
                         pname_s = str(pname)
                         if pname_s.startswith("Convergence Criteria"):
+                            if copy_from_base:
+                                val = get_oo_val(an_oo, base_setup_name, pname)
+                                if val is not None and str(val).strip() != "":
+                                    base_conv_values[pname_s] = val
+                        elif pname_s in props_dict:
                             val = get_oo_val(an_oo, base_setup_name, pname)
                             if val is not None:
-                                conv_values[pname_s] = val
+                                props_dict[pname_s] = val
             except Exception:
                 pass
 
-        for key in list(props_dict):
-            if str(key).startswith("Convergence Criteria"):
-                props_dict.pop(key)
-        props_dict.update(conv_values)
+        if copy_from_base:
+            for full_name, val in base_conv_values.items():
+                coerced = _coerce_convergence_criterion(full_name, val)
+                if coerced is not None:
+                    props_dict[full_name] = coerced
         for key, val in conv_overrides.items():
             full_name = key if key.startswith("Convergence Criteria") else f"Convergence Criteria - {key}"
-            props_dict[full_name] = str(val)
+            coerced = _coerce_convergence_criterion(full_name, val)
+            if coerced is not None:
+                props_dict[full_name] = coerced
 
         for strip_key in ("ID", "SetupType", "Name", "NextUniqueID", "MoveBackwards"):
             props_dict.pop(strip_key, None)

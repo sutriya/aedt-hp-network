@@ -158,22 +158,21 @@ class SolverTab:
             style="PyAEDT.TLabelframe",
             padding=10,
         )
-        grp_iter.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(0, 10))
+        grp_iter.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         grp_iter.grid_columnconfigure(1, weight=1)
+        grp_iter.grid_columnconfigure(3, weight=1)
 
-        iter_fields = [
-            ("Max Iterations:", self._var_conv_max_iter),
-            ("Flow:", self._var_conv_flow),
-            ("Energy:", self._var_conv_energy),
-            ("Turbulent Kinetic Energy:", self._var_conv_tke),
-            ("Turbulent Dissipation Rate:", self._var_conv_tdr),
-            ("Specific Dissipation Rate:", self._var_conv_sdr),
-            ("Discrete Ordinates:", self._var_conv_do),
-        ]
-        for idx, (label, var) in enumerate(iter_fields):
-            ttk.Label(grp_iter, text=label, style="PyAEDT.TLabel").grid(row=idx, column=0, sticky="w", pady=3)
+        criteria_specs = self._convergence_criteria_specs()
+        split_idx = (len(criteria_specs) + 1) // 2
+        for idx, (_short, label, var) in enumerate(criteria_specs):
+            col_offset = 0 if idx < split_idx else 2
+            row_idx = idx if idx < split_idx else idx - split_idx
+            lbl_padx = (0, 0) if col_offset == 0 else (16, 0)
+            ttk.Label(grp_iter, text=label, style="PyAEDT.TLabel").grid(
+                row=row_idx, column=col_offset, sticky="w", padx=lbl_padx, pady=3
+            )
             ttk.Entry(grp_iter, textvariable=var, style="PyAEDT.TEntry").grid(
-                row=idx, column=1, sticky="ew", padx=(8, 0), pady=3
+                row=row_idx, column=col_offset + 1, sticky="ew", padx=(8, 0), pady=3
             )
 
         ttk.Checkbutton(
@@ -181,7 +180,7 @@ class SolverTab:
             text="Copy criteria from base setup (blank = inherited from base)",
             variable=self._var_conv_copy_base,
             style="PyAEDT.TCheckbutton",
-        ).grid(row=len(iter_fields), column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=split_idx, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         grp_out = ttk.LabelFrame(self._parent, text="CSV Outputs", style="PyAEDT.TLabelframe", padding=10)
         grp_out.grid(row=2, column=0, columnspan=2, sticky="ew")
@@ -220,8 +219,9 @@ class SolverTab:
             iter_conv = conv.get("iter_setup_convergence") or {}
             self._var_conv_copy_base.set(bool(iter_conv.get("copy_from_base", True)))
             conv_crit = iter_conv.get("criteria") or {}
-            for short, var in self._convergence_criteria_vars():
-                var.set(str(conv_crit.get(short) or ""))
+            for short, _label, var in self._convergence_criteria_specs():
+                val = conv_crit.get(short)
+                var.set("" if val is None else str(val))
 
             out = cfg.get("output") or {}
             self._var_out_log.set(str(out.get("log", "results/iter_log.csv")))
@@ -256,25 +256,33 @@ class SolverTab:
         iter_conv = conv.setdefault("iter_setup_convergence", {})
         iter_conv["copy_from_base"] = bool(self._var_conv_copy_base.get())
         conv_crit = iter_conv.setdefault("criteria", {})
-        for short, var in self._convergence_criteria_vars():
+        for short, _label, var in self._convergence_criteria_specs():
             txt = var.get().strip()
-            conv_crit[short] = txt or None
+            if not txt:
+                conv_crit[short] = None
+            elif short == "Max Iterations":
+                parsed = int(float(txt))
+                if parsed <= 0:
+                    raise ValueError("Solver Max Iterations must be a positive integer.")
+                conv_crit[short] = parsed
+            else:
+                conv_crit[short] = txt
 
         out = cfg.setdefault("output", {})
         out["log"] = self._var_out_log.get().strip() or "results/iter_log.csv"
         out["summary"] = self._var_out_summary.get().strip() or "results/pipes_summary.csv"
         cfg["save_project"] = bool(self._var_save_project.get())
 
-    def _convergence_criteria_vars(self) -> list[tuple[str, tk.StringVar]]:
-        """Short AEDT criterion names paired with their Tk entry variables."""
+    def _convergence_criteria_specs(self) -> list[tuple[str, str, tk.StringVar]]:
+        """Short AEDT criterion names paired with GUI labels and Tk entry variables."""
         return [
-            ("Max Iterations", self._var_conv_max_iter),
-            ("Flow", self._var_conv_flow),
-            ("Energy", self._var_conv_energy),
-            ("Turbulent Kinetic Energy", self._var_conv_tke),
-            ("Turbulent Dissipation Rate", self._var_conv_tdr),
-            ("Specific Dissipation Rate", self._var_conv_sdr),
-            ("Discrete Ordinates", self._var_conv_do),
+            ("Max Iterations", "Solver Max Iterations:", self._var_conv_max_iter),
+            ("Flow", "Flow:", self._var_conv_flow),
+            ("Energy", "Energy:", self._var_conv_energy),
+            ("Discrete Ordinates", "Discrete Ordinates:", self._var_conv_do),
+            ("Turbulent Kinetic Energy", "Turbulent Kinetic Energy:", self._var_conv_tke),
+            ("Turbulent Dissipation Rate", "Turbulent Dissipation Rate:", self._var_conv_tdr),
+            ("Specific Dissipation Rate", "Specific Dissipation Rate:", self._var_conv_sdr),
         ]
 
     def set_aedt_setups(self, setups: list[str]) -> None:

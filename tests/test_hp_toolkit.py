@@ -181,12 +181,21 @@ class _MockIcepak:
         self.oanalysis = _MockAnalysisModule(self)
         self.odesign = object()
         self._oo_analysis = object()
-        self._oo_props: dict[str, dict[str, str]] = {}
+        self._oo_props: dict[str, dict[str, Any]] = {}
+        self._setup_props: dict[str, dict[str, Any]] = {}
         self._temp_c_by_ns = dict(temp_c_by_ns)
         self._solve_count = 0
 
-    def set_oo_props(self, setup: str, props: dict[str, str]) -> None:
+    def set_oo_props(self, setup: str, props: dict[str, Any]) -> None:
         self._oo_props[setup] = dict(props)
+
+    def set_setup_props(self, setup: str, props: dict[str, Any]) -> None:
+        self._setup_props[setup] = dict(props)
+
+    def get_setup(self, setup: str):
+        if setup not in self._setup_props:
+            return None
+        return type("_MockSetup", (), {"props": dict(self._setup_props[setup])})()
 
     def get_oo_name(self, obj: object) -> list[str]:
         if obj is self.odesign:
@@ -481,12 +490,29 @@ class TestContinuationSetup(unittest.TestCase):
             temp_c_by_ns={},
         )
 
-    def _edit_args_str(self, ipk: _MockIcepak) -> str:
-        self.assertIsNotNone(ipk.oanalysis.last_edit_args)
-        return repr(ipk.oanalysis.last_edit_args)
+    def _edit_args_dict(self, ipk: _MockIcepak) -> dict[str, Any]:
+        raw = ipk.oanalysis.last_edit_args
+        self.assertIsNotNone(raw)
+        parsed: dict[str, Any] = {}
+        idx = 1
+        while idx < len(raw):
+            item = raw[idx]
+            if isinstance(item, str) and item.endswith(":=") and (idx + 1) < len(raw):
+                parsed[item[:-2]] = raw[idx + 1]
+                idx += 2
+            else:
+                idx += 1
+        return parsed
 
     def test_criteria_from_config_without_base_copy(self) -> None:
         ipk = self._mk_ipk()
+        ipk.set_oo_props(
+            "Setup1",
+            {
+                "Convergence Criteria - Flow": "0.0005",
+                "Convergence Criteria - Turbulent Kinetic Energy": "0.002",
+            },
+        )
         ok, frozen = prepare_continuation_setup(
             ipk,
             "Setup1",
@@ -500,13 +526,39 @@ class TestContinuationSetup(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertTrue(frozen)
-        args_str = self._edit_args_str(ipk)
-        self.assertIn("Convergence Criteria - Flow", args_str)
-        self.assertIn("1e-05", args_str)
-        self.assertIn("Convergence Criteria - Energy", args_str)
-        self.assertIn("1e-09", args_str)
-        self.assertIn("Convergence Criteria - Max Iterations", args_str)
-        self.assertIn("400", args_str)
+        args = self._edit_args_dict(ipk)
+        self.assertEqual(args["Convergence Criteria - Flow"], "1e-05")
+        self.assertEqual(args["Convergence Criteria - Energy"], "1e-09")
+        self.assertEqual(args["Convergence Criteria - Max Iterations"], 400)
+        self.assertIs(type(args["Convergence Criteria - Max Iterations"]), int)
+        self.assertNotIn("Convergence Criteria - Turbulent Kinetic Energy", args)
+
+    def test_non_convergence_oo_props_preserved_when_copy_from_base_false(self) -> None:
+        ipk = self._mk_ipk()
+        ipk.set_oo_props(
+            "Setup1",
+            {
+                "Include Flow": False,
+                "Convergence Criteria - Energy": "1e-08",
+            },
+        )
+        ok, frozen = prepare_continuation_setup(
+            ipk,
+            "Setup1",
+            "Setup1_HP_Iter",
+            {},
+            frozen_flow=True,
+            setup_convergence={
+                "copy_from_base": False,
+                "criteria": {"Energy": "1e-10"},
+            },
+        )
+        self.assertTrue(ok)
+        self.assertFalse(frozen)
+        args = self._edit_args_dict(ipk)
+        self.assertIs(args["Include Flow"], False)
+        self.assertNotIn("Frozen Flow Simulation", args)
+        self.assertEqual(args["Convergence Criteria - Energy"], "1e-10")
 
     def test_criteria_copied_from_base_when_unconfigured(self) -> None:
         ipk = self._mk_ipk()
@@ -516,17 +568,37 @@ class TestContinuationSetup(unittest.TestCase):
                 "Convergence Criteria - Flow": "0.0005",
                 "Convergence Criteria - Energy": "1e-08",
                 "Convergence Criteria - Turbulent Kinetic Energy": "0.001",
+                "Convergence Criteria - Max Iterations": "350",
             },
         )
         ok, frozen = prepare_continuation_setup(ipk, "Setup1", "Setup1_HP_Iter", {}, frozen_flow=True)
         self.assertTrue(ok)
         self.assertTrue(frozen)
-        args_str = self._edit_args_str(ipk)
-        self.assertIn("Convergence Criteria - Flow", args_str)
-        self.assertIn("0.0005", args_str)
-        self.assertIn("Convergence Criteria - Energy", args_str)
-        self.assertIn("1e-08", args_str)
-        self.assertIn("Convergence Criteria - Turbulent Kinetic Energy", args_str)
+        args = self._edit_args_dict(ipk)
+        self.assertEqual(args["Convergence Criteria - Flow"], "0.0005")
+        self.assertEqual(args["Convergence Criteria - Energy"], "1e-08")
+        self.assertEqual(args["Convergence Criteria - Turbulent Kinetic Energy"], "0.001")
+        self.assertEqual(args["Convergence Criteria - Max Iterations"], 350)
+        self.assertIs(type(args["Convergence Criteria - Max Iterations"]), int)
+
+    def test_base_setup_props_fallback_when_oo_empty(self) -> None:
+        ipk = self._mk_ipk()
+        ipk.set_setup_props(
+            "Setup1",
+            {
+                "Flow Regime": "Turbulent",
+                "Convergence Criteria - Energy": "1e-09",
+                "Convergence Criteria - Max Iterations": "250",
+            },
+        )
+        ok, frozen = prepare_continuation_setup(ipk, "Setup1", "Setup1_HP_Iter", {}, frozen_flow=True)
+        self.assertTrue(ok)
+        self.assertTrue(frozen)
+        args = self._edit_args_dict(ipk)
+        self.assertEqual(args["Flow Regime"], "Turbulent")
+        self.assertEqual(args["Convergence Criteria - Energy"], "1e-09")
+        self.assertEqual(args["Convergence Criteria - Max Iterations"], 250)
+        self.assertIs(type(args["Convergence Criteria - Max Iterations"]), int)
 
     def test_config_overrides_base_copy(self) -> None:
         ipk = self._mk_ipk()
@@ -547,14 +619,11 @@ class TestContinuationSetup(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertTrue(frozen)
-        args_str = self._edit_args_str(ipk)
-        self.assertIn("Convergence Criteria - Flow", args_str)
-        self.assertIn("0.0005", args_str)
-        self.assertIn("Convergence Criteria - Energy", args_str)
-        self.assertIn("2e-09", args_str)
-        self.assertNotIn("1e-08", args_str)
+        args = self._edit_args_dict(ipk)
+        self.assertEqual(args["Convergence Criteria - Flow"], "0.0005")
+        self.assertEqual(args["Convergence Criteria - Energy"], "2e-09")
 
-    def test_empty_config_falls_back_to_base_copy(self) -> None:
+    def test_empty_or_blank_config_falls_back_to_base_copy(self) -> None:
         ipk = self._mk_ipk()
         ipk.set_oo_props("Setup1", {"Convergence Criteria - Flow": "0.0005"})
         ok, _ = prepare_continuation_setup(
@@ -563,12 +632,30 @@ class TestContinuationSetup(unittest.TestCase):
             "Setup1_HP_Iter",
             {},
             frozen_flow=False,
-            setup_convergence={"copy_from_base": False},
+            setup_convergence={"copy_from_base": False, "criteria": {"Flow": "  ", "Energy": ""}},
         )
         self.assertTrue(ok)
-        args_str = self._edit_args_str(ipk)
-        self.assertIn("Convergence Criteria - Flow", args_str)
-        self.assertIn("0.0005", args_str)
+        args = self._edit_args_dict(ipk)
+        self.assertEqual(args["Convergence Criteria - Flow"], "0.0005")
+
+    def test_invalid_max_iterations_skipped_gracefully(self) -> None:
+        ipk = self._mk_ipk()
+        ipk.set_oo_props("Setup1", {"Convergence Criteria - Max Iterations": 200})
+        ok, _ = prepare_continuation_setup(
+            ipk,
+            "Setup1",
+            "Setup1_HP_Iter",
+            {},
+            frozen_flow=False,
+            setup_convergence={
+                "copy_from_base": True,
+                "criteria": {"Max Iterations": "not_an_int", "Energy": "1e-09"},
+            },
+        )
+        self.assertTrue(ok)
+        args = self._edit_args_dict(ipk)
+        self.assertEqual(args["Convergence Criteria - Max Iterations"], 200)
+        self.assertEqual(args["Convergence Criteria - Energy"], "1e-09")
 
 
 class TestGUISmoke(unittest.TestCase):
