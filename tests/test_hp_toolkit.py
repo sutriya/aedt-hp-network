@@ -7,14 +7,23 @@ All tests are deterministic and never sleep (clock/sleep dependencies are inject
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from typing import Any
 
 import hp_network as hp_solver
 from hp_toolkit.aedt_cad import split_bulk_2d_named_selections, split_bulk_named_selections
-from hp_toolkit.aedt_icepak import boundary_exists, prepare_continuation_setup
+from hp_toolkit.aedt_icepak import (
+    boundary_exists,
+    build_empirical_network,
+    prepare_continuation_setup,
+    read_section_temps,
+)
 from hp_toolkit.config import (
     discover_pipes_from_named_selections,
     get_calc_mode,
@@ -69,7 +78,8 @@ class _MockFieldSummary:
     def add_calculation(self, _ent: str, _geom: str, geom_name: str, _qty: str) -> None:
         self._geoms.append(geom_name)
 
-    def get_field_summary_data(self, setup: str) -> dict:
+    def get_field_summary_data(self, setup: str, variation: dict | None = None) -> dict:
+        self._ipk.field_summary_calls.append((setup, copy.deepcopy(variation)))
         temps_c = [self._ipk.surface_temp_c(g) for g in self._geoms]
         return {
             "Mean": temps_c,
@@ -183,6 +193,7 @@ class _MockIcepak:
         self._oo_analysis = object()
         self._oo_props: dict[str, dict[str, Any]] = {}
         self._setup_props: dict[str, dict[str, Any]] = {}
+        self.field_summary_calls: list[tuple[str, dict | None]] = []
         self._temp_c_by_ns = dict(temp_c_by_ns)
         self._solve_count = 0
 
@@ -656,6 +667,86 @@ class TestContinuationSetup(unittest.TestCase):
         args = self._edit_args_dict(ipk)
         self.assertEqual(args["Convergence Criteria - Max Iterations"], 200)
         self.assertEqual(args["Convergence Criteria - Energy"], "1e-09")
+
+    def test_field_summary_passes_current_nominal_variation_and_handles_sweep_error(self) -> None:
+        class _NominalDesign:
+            def __init__(self) -> None:
+                self.vars = {"_hp_HP1_R_Face1_CoreEvap": "2.0e-01cel_per_w"}
+                self.get_val_calls = 0
+
+            def GetVariables(self) -> list[str]:
+                return list(self.vars.keys())
+
+            def GetVariableValue(self, name: str) -> str:
+                self.get_val_calls += 1
+                return self.vars[name]
+
+            def SetVariableValue(self, name: str, val: str) -> None:
+                self.vars[name] = val
+
+            def GetNominalVariation(self) -> str:
+                return " ".join(f"{k}='{v}'" for k, v in self.vars.items())
+
+        ipk = _MockIcepak(
+            ns_faces={"NS_EVAP_HP1": [1], "NS_COND_HP1": [3]},
+            face_areas_mm2={1: 3200.0, 3: 3200.0},
+            face_bodies={1: "HP1", 3: "HP1"},
+            temp_c_by_ns={"NS_EVAP_HP1": 75.0, "NS_COND_HP1": 55.0},
+        )
+        odesign = _NominalDesign()
+        ipk.odesign = odesign
+        pipe_faces = {"HP1": {"Evap": {1: 0.0032}, "Adiab": {}, "Cond": {3: 0.0032}}}
+        clean_ns = {"HP1": {"Evap": "NS_EVAP_HP1", "Cond": "NS_COND_HP1"}}
+
+        # 1. Updating a parameterized network must use GetVariables() only (0 GetVariableValue calls)
+        net = build_empirical_network(ipk, "HP1", pipe_faces["HP1"], r_tot=0.25)
+        now_param, bnd_edited = net.update(ipk, meta_kind="resistance", meta_val=0.25, is_parameterized=True)
+        self.assertTrue(now_param)
+        self.assertFalse(bnd_edited)
+        self.assertEqual(odesign.get_val_calls, 0)
+
+        # 2. FieldSummary must receive the updated nominal variation directly
+        temps = read_section_temps(ipk, pipe_faces, "Setup1_HP_Iter", clean_ns_map=clean_ns)
+        self.assertAlmostEqual(temps["HP1"]["T_evap"], 348.15, places=6)
+        self.assertAlmostEqual(temps["HP1"]["T_cond"], 328.15, places=6)
+        self.assertEqual(len(ipk.field_summary_calls), 1)
+        sweep_used, var_used = ipk.field_summary_calls[0]
+        self.assertEqual(sweep_used, "Setup1_HP_Iter : SteadyState")
+        self.assertIsInstance(var_used, dict)
+        self.assertIn("_hp_HP1_R_Face1_CoreEvap", var_used)
+        self.assertEqual(var_used["_hp_HP1_R_Face1_CoreEvap"], odesign.vars["_hp_HP1_R_Face1_CoreEvap"])
+
+    def test_cli_subprocess_writes_structured_error_result_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_cfg_path = os.path.join(tmpdir, "bad_cfg.json")
+            res_json_path = os.path.join(tmpdir, "res.json")
+            with open(bad_cfg_path, "w", encoding="utf-8") as f:
+                json.dump({"mode": "invalid_mode", "pipes": {}}, f)
+
+            script = os.path.abspath(hp_solver.__file__)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-u",
+                    script,
+                    "--config",
+                    bad_cfg_path,
+                    "--write-dir",
+                    tmpdir,
+                    "--result-json",
+                    res_json_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue(os.path.isfile(res_json_path))
+            with open(res_json_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            self.assertFalse(payload["ok"])
+            self.assertIn("Unknown mode", payload["error"])
+            self.assertIn("Traceback", payload["traceback"])
 
 
 class TestGUISmoke(unittest.TestCase):

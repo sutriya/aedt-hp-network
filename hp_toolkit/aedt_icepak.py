@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import time
 from typing import Any
 
 from hp_toolkit.aedt_cad import create_temp_face_selection, sanitize_var_token
@@ -52,13 +53,13 @@ class BuiltNetwork:
     ) -> bool:
         """Push this network to AEDT parameterized by local ``_hp_*`` design variables."""
         net = self._network_obj
-        existing_vars = _get_design_variables(ipk)
+        existing_names = _get_design_variable_names(ipk)
 
         link_var_map: dict[str, str] = {}
         vars_ok = bool(self._link_values)
         for lname, r_val in self._link_values.items():
             vname = _make_link_var_name(lname)
-            if _set_design_variable(ipk, vname, f"{r_val:.6e}cel_per_w", existing_vars=existing_vars):
+            if _set_design_variable(ipk, vname, f"{r_val:.6e}cel_per_w", existing_names=existing_names):
                 link_var_map[lname] = vname
             else:
                 vars_ok = False
@@ -68,7 +69,7 @@ class BuiltNetwork:
                 ipk,
                 _meta_var_name(self._hp_name, meta_kind),
                 _format_meta_value(meta_kind, meta_val),
-                existing_vars=existing_vars,
+                existing_names=existing_names,
             )
 
         oboundary = getattr(ipk, "oboundary", None)
@@ -117,11 +118,11 @@ class BuiltNetwork:
     ) -> tuple[bool, bool]:
         """Update link resistances. Returns ``(now_parameterized, boundary_edited)``."""
         if is_parameterized and self._link_values:
-            existing_vars = _get_design_variables(ipk)
+            existing_names = _get_design_variable_names(ipk)
             ok = True
             for lname, r_val in self._link_values.items():
                 vname = _make_link_var_name(lname)
-                if not _set_design_variable(ipk, vname, f"{r_val:.6e}cel_per_w", existing_vars=existing_vars):
+                if not _set_design_variable(ipk, vname, f"{r_val:.6e}cel_per_w", existing_names=existing_names):
                     ok = False
                     break
             if ok:
@@ -129,7 +130,7 @@ class BuiltNetwork:
                     ipk,
                     _meta_var_name(self._hp_name, meta_kind),
                     _format_meta_value(meta_kind, meta_val),
-                    existing_vars=existing_vars,
+                    existing_names=existing_names,
                 )
                 return True, False
 
@@ -219,6 +220,21 @@ def _format_meta_value(meta_kind: str, meta_val: float) -> str:
     return f"{meta_val:.6f}kel"
 
 
+def _get_design_variable_names(ipk) -> set[str]:
+    """Return existing local design variable names via a single ``GetVariables()`` call."""
+    odesign = getattr(ipk, "odesign", None)
+    get_vars = getattr(odesign, "GetVariables", None)
+    if callable(get_vars):
+        try:
+            return {str(n) for n in (get_vars() or []) if n}
+        except Exception:
+            pass
+    mock_vars = getattr(ipk, "_design_vars", None)
+    if isinstance(mock_vars, dict):
+        return {str(k) for k in mock_vars}
+    return set()
+
+
 def _get_design_variables(ipk) -> dict[str, str]:
     """Return local design variables ``{name: value_str}`` via native AEDT API."""
     odesign = getattr(ipk, "odesign", None)
@@ -240,18 +256,18 @@ def _set_design_variable(
     ipk,
     name: str,
     value: str,
-    existing_vars: dict[str, str] | None = None,
+    existing_names: set[str] | None = None,
 ) -> bool:
     """Create or update a local design variable on ``ipk`` without touching ``.aedt`` on disk."""
     odesign = getattr(ipk, "odesign", None)
-    known = existing_vars if existing_vars is not None else _get_design_variables(ipk)
+    known = existing_names if existing_names is not None else _get_design_variable_names(ipk)
 
     if name in known:
         set_val = getattr(odesign, "SetVariableValue", None)
         if callable(set_val):
             try:
                 set_val(name, str(value))
-                known[name] = str(value)
+                known.add(name)
                 return True
             except Exception:
                 pass
@@ -259,7 +275,7 @@ def _set_design_variable(
     if hasattr(ipk, "__setitem__"):
         try:
             ipk[name] = str(value)
-            known[name] = str(value)
+            known.add(name)
             return True
         except Exception:
             pass
@@ -268,7 +284,7 @@ def _set_design_variable(
     if callable(set_val):
         try:
             set_val(name, str(value))
-            known[name] = str(value)
+            known.add(name)
             return True
         except Exception:
             pass
@@ -276,7 +292,7 @@ def _set_design_variable(
     mock_vars = getattr(ipk, "_design_vars", None)
     if isinstance(mock_vars, dict):
         mock_vars[name] = str(value)
-        known[name] = str(value)
+        known.add(name)
         return True
     return False
 
@@ -476,10 +492,17 @@ def _resolve_setup_sweep(ipk, setup: str) -> str:
     """Convert setup name like ``'Setup1'`` into ``'Setup1 : SteadyState'``."""
     if ":" in setup:
         return setup
-    for sweep in getattr(ipk, "existing_analysis_sweeps", None) or []:
-        if sweep == setup or sweep.startswith(f"{setup} :"):
-            return sweep
-    return f"{setup} : {ipk.solution_type}"
+    try:
+        for sweep in getattr(ipk, "existing_analysis_sweeps", None) or []:
+            if sweep == setup or sweep.startswith(f"{setup} :"):
+                return sweep
+    except Exception as exc:
+        log(f"  [warn] could not query existing_analysis_sweeps for '{setup}' ({exc}); using default sweep.")
+    try:
+        sol_type = getattr(ipk, "solution_type", None) or "SteadyState"
+    except Exception:
+        sol_type = "SteadyState"
+    return f"{setup} : {sol_type}"
 
 
 _INT_CONVERGENCE_KEYS = frozenset({"Convergence Criteria - Max Iterations"})
@@ -826,14 +849,27 @@ def _temp_val_to_kelvin(val: float, unit_str: str | None) -> float:
     return val + 273.15
 
 
-def _mean_face_temp_k(ipk, faces: list[int], setup_sweep: str, label: str) -> float | None:
+def _mean_face_temp_k(
+    ipk,
+    faces: list[int],
+    setup_sweep: str,
+    label: str,
+    variation: dict[str, str] | None = None,
+) -> float | None:
     """Fallback per-entity mean temperature evaluation in Kelvin."""
     try:
-        data = ipk.post.evaluate_faces_quantity(
-            faces=faces,
-            quantity="Temperature",
-            setup_name=setup_sweep,
-        )
+        kwargs: dict[str, Any] = {
+            "faces": faces,
+            "quantity": "Temperature",
+            "setup_name": setup_sweep,
+        }
+        if variation:
+            kwargs["variations"] = variation
+        try:
+            data = ipk.post.evaluate_faces_quantity(**kwargs)
+        except TypeError:
+            kwargs.pop("variations", None)
+            data = ipk.post.evaluate_faces_quantity(**kwargs)
         if not data or "Mean" not in data:
             log(f"[warn] {label}: empty Fields Summary result: {data!r}")
             return None
@@ -851,17 +887,21 @@ def _read_batched_surface_temps(
 ) -> list[float | None]:
     """Read mean surface temperatures (K) for ``[(label, fids, clean_ns, tmp_ns_name), ...]``.
 
-    Uses a single batched ``FieldSummary`` call across all entries (zero modeler edits
-    when ``clean_ns`` is provided), falling back to ``evaluate_faces_quantity``.
+    Passes the current nominal variation directly into ``FieldSummary`` so PyAEDT
+    skips its expensive ``available_variations`` gRPC scan and always reads the
+    latest solved iteration rather than variation index ``[0]``.
     """
     if not tasks:
         return []
     setup_sweep = _resolve_setup_sweep(ipk, setup)
+    nom_var = snapshot_nominal_variation(ipk)
+    log(f"  [post] reading {len(tasks)} surface(s) from '{setup_sweep}' (nominal vars: {len(nom_var)}) ...")
 
     create_fs = getattr(getattr(ipk, "post", None), "create_field_summary", None)
     if callable(create_fs):
         temp_names: list[str] = []
         try:
+            t0 = time.monotonic()
             fs = create_fs()
             for _, fids, c_ns, tmp_name in tasks:
                 if c_ns:
@@ -872,7 +912,13 @@ def _read_batched_surface_temps(
                     geom_name = tmp_name
                 fs.add_calculation("Object", "Surface", geom_name, "Temperature")
 
-            content = fs.get_field_summary_data(setup=setup_sweep)
+            if nom_var:
+                try:
+                    content = fs.get_field_summary_data(setup=setup_sweep, variation=nom_var)
+                except TypeError:
+                    content = fs.get_field_summary_data(setup=setup_sweep)
+            else:
+                content = fs.get_field_summary_data(setup=setup_sweep)
             means = content.get("Mean") if isinstance(content, dict) else None
             if not means or len(means) != len(tasks):
                 raise ValueError(
@@ -891,6 +937,7 @@ def _read_batched_surface_temps(
                     if m:
                         unit = m.group(1)
                 results.append(_temp_val_to_kelvin(val, unit))
+            log(f"  [post] FieldSummary read {len(tasks)} surface(s) in {time.monotonic() - t0:.2f}s")
             return results
         except Exception as exc:
             log(f"  [info] {fallback_note} ({exc}); falling back to per-entity evaluation.")
@@ -904,7 +951,10 @@ def _read_batched_surface_temps(
                         except Exception:
                             pass
 
-    return [_mean_face_temp_k(ipk, fids, setup_sweep, label) for label, fids, _, _ in tasks]
+    return [
+        _mean_face_temp_k(ipk, fids, setup_sweep, label, variation=nom_var)
+        for label, fids, _, _ in tasks
+    ]
 
 
 def read_section_temps(

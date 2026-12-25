@@ -22,7 +22,9 @@ import copy
 import json
 import os
 import queue
+import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import traceback
@@ -68,6 +70,9 @@ class HPNetworkGUI:
         self._busy = False
         self._msg_queue: queue.Queue[tuple] = queue.Queue()
         self._poll_id: str | None = None
+        self._proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen | None = None
+        self._run_cancelled = False
 
         if config_path is None:
             self._config_path = os.path.join(_SCRIPT_DIR, "hp_config.json")
@@ -192,13 +197,22 @@ class HPNetworkGUI:
         )
         self._progress.grid(row=0, column=1, padx=10)
 
+        self._btn_stop = ttk.Button(
+            bottom,
+            text="Stop",
+            style="PyAEDT.TButton",
+            command=self.stop_run,
+            state="disabled",
+        )
+        self._btn_stop.grid(row=0, column=2, padx=(0, 6))
+
         self._btn_build_only = ttk.Button(
             bottom,
             text="Build Only",
             style="PyAEDT.TButton",
             command=lambda: self.start_run(build_only=True, solve_only=False),
         )
-        self._btn_build_only.grid(row=0, column=2, padx=(0, 6))
+        self._btn_build_only.grid(row=0, column=3, padx=(0, 6))
 
         self._btn_solve_only = ttk.Button(
             bottom,
@@ -206,7 +220,7 @@ class HPNetworkGUI:
             style="PyAEDT.TButton",
             command=lambda: self.start_run(build_only=False, solve_only=True),
         )
-        self._btn_solve_only.grid(row=0, column=3, padx=(0, 6))
+        self._btn_solve_only.grid(row=0, column=4, padx=(0, 6))
 
         self._btn_solve = ttk.Button(
             bottom,
@@ -214,7 +228,7 @@ class HPNetworkGUI:
             style="PyAEDT.ActionLaunch.TButton",
             command=lambda: self.start_run(build_only=False, solve_only=False),
         )
-        self._btn_solve.grid(row=0, column=4)
+        self._btn_solve.grid(row=0, column=5)
 
     def _on_solver_defaults_changed(self) -> None:
         if hasattr(self, "_pipes_tab"):
@@ -305,7 +319,7 @@ class HPNetworkGUI:
     # Thread-Safe AEDT Background Workers
     # ------------------------------------------------------------------
 
-    def _set_busy(self, busy: bool, status_text: str = "") -> None:
+    def _set_busy(self, busy: bool, status_text: str = "", cancellable: bool = False) -> None:
         self._busy = busy
         state = "disabled" if busy else "normal"
         for btn in (
@@ -317,6 +331,7 @@ class HPNetworkGUI:
             self._btn_save,
         ):
             btn.configure(state=state)
+        self._btn_stop.configure(state="normal" if (busy and cancellable) else "disabled")
         self._pipes_tab.set_busy(busy)
         if busy:
             self._progress.start(12)
@@ -402,12 +417,43 @@ class HPNetworkGUI:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _terminate_active_proc(self) -> bool:
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            proc.terminate()
+        except Exception:
+            return False
+
+        def _force_kill() -> None:
+            try:
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_force_kill, daemon=True).start()
+        return True
+
+    def stop_run(self) -> None:
+        self._run_cancelled = True
+        self._btn_stop.configure(state="disabled")
+        if self._terminate_active_proc():
+            self._results_tab.append_log("[gui] Stopping solver subprocess (AEDT/Icepak remains open)...")
+            self._set_status("Stopping solver subprocess...")
+
     def start_run(self, build_only: bool = False, solve_only: bool = False) -> None:
         if self._busy or (build_only and solve_only):
             return
         try:
             self.sync_all_to_cfg()
             cfg_snapshot = copy.deepcopy(self._cfg)
+            cfg_snapshot["build_only"] = bool(build_only)
+            cfg_snapshot["solve_only"] = bool(solve_only)
             _, active_pipes, _ = hp_solver.validate_config(cfg_snapshot)
         except Exception as exc:
             self._set_status(f"Configuration error: {exc}")
@@ -423,22 +469,125 @@ class HPNetworkGUI:
         else:
             mode_str = "Build & Solve (Iterate)"
         self._results_tab.append_log(f"=== Starting {mode_str} ({len(active_pipes)} active pipe(s)) ===")
-        self._set_busy(True, f"Running {mode_str}...")
+        self._run_cancelled = False
+        self._set_busy(True, f"Running {mode_str}...", cancellable=True)
 
-        def _log_cb(msg: str) -> None:
-            self._msg_queue.put(("log", msg))
+        write_dir = os.path.dirname(self._config_path) or _SCRIPT_DIR
+        solver_script = os.path.join(_SCRIPT_DIR, "hp_network.py")
+        py_exe = sys.executable or ""
+        use_subprocess = bool(
+            py_exe
+            and os.path.isfile(py_exe)
+            and "python" in os.path.basename(py_exe).lower()
+            and os.path.isfile(solver_script)
+        )
 
         def _worker() -> None:
+            if not use_subprocess:
+                try:
+                    rows = hp_solver.run(
+                        cfg_snapshot,
+                        build_only=build_only,
+                        solve_only=solve_only,
+                        log_callback=lambda msg: self._msg_queue.put(("log", msg)),
+                        write_dir=write_dir,
+                    )
+                    self._msg_queue.put(("run_done", True, rows, (build_only, solve_only)))
+                except Exception as exc:
+                    tb = traceback.format_exc()
+                    print(tb, flush=True)
+                    self._msg_queue.put(("run_done", False, str(exc), tb))
+                return
+
+            tmp_cfg_path: str | None = None
+            tmp_res_path: str | None = None
             try:
-                rows = hp_solver.run(
-                    cfg_snapshot,
-                    build_only=build_only,
-                    solve_only=solve_only,
-                    log_callback=_log_cb,
+                fd_cfg, tmp_cfg_path = tempfile.mkstemp(prefix="hp_cfg_", suffix=".json")
+                with os.fdopen(fd_cfg, "w", encoding="utf-8") as f_cfg:
+                    json.dump(cfg_snapshot, f_cfg, indent=2)
+                fd_res, tmp_res_path = tempfile.mkstemp(prefix="hp_res_", suffix=".json")
+                os.close(fd_res)
+                os.remove(tmp_res_path)
+
+                cmd = [
+                    py_exe,
+                    "-u",
+                    solver_script,
+                    "--config",
+                    tmp_cfg_path,
+                    "--write-dir",
+                    write_dir,
+                    "--result-json",
+                    tmp_res_path,
+                ]
+                if build_only:
+                    cmd.append("--build-only")
+                if solve_only:
+                    cmd.append("--solve-only")
+
+                env = os.environ.copy()
+                env["PYTHONUNBUFFERED"] = "1"
+                env["PYTHONIOENCODING"] = "utf-8"
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                    creationflags=creationflags,
                 )
-                self._msg_queue.put(("run_done", True, rows, (build_only, solve_only)))
+                with self._proc_lock:
+                    self._active_proc = proc
+
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        self._msg_queue.put(("log", raw_line.rstrip("\r\n")))
+                    proc.stdout.close()
+                rc = proc.wait()
+
+                with self._proc_lock:
+                    self._active_proc = None
+
+                if self._run_cancelled:
+                    self._msg_queue.put(("run_cancelled", None))
+                    return
+
+                if tmp_res_path and os.path.isfile(tmp_res_path):
+                    with open(tmp_res_path, "r", encoding="utf-8") as f_res:
+                        res_data = json.load(f_res)
+                    if res_data.get("ok"):
+                        self._msg_queue.put(("run_done", True, res_data.get("rows", []), (build_only, solve_only)))
+                    else:
+                        self._msg_queue.put(
+                            (
+                                "run_done",
+                                False,
+                                str(res_data.get("error") or f"Solver exited with code {rc}"),
+                                str(res_data.get("traceback") or ""),
+                            )
+                        )
+                elif rc == 0:
+                    self._msg_queue.put(("run_done", True, [], (build_only, solve_only)))
+                else:
+                    self._msg_queue.put(("run_done", False, f"Solver process exited with code {rc}", ""))
             except Exception as exc:
-                self._msg_queue.put(("run_done", False, str(exc), traceback.format_exc()))
+                with self._proc_lock:
+                    self._active_proc = None
+                tb = traceback.format_exc()
+                print(tb, flush=True)
+                self._msg_queue.put(("run_done", False, str(exc), tb))
+            finally:
+                for p in (tmp_cfg_path, tmp_res_path):
+                    if p and os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -453,6 +602,9 @@ class HPNetworkGUI:
                     self._handle_refresh_done(item[1], item[2])
                 elif kind == "bulk_split_done":
                     self._handle_bulk_split_done(item[1], item[2], item[3])
+                elif kind == "run_cancelled":
+                    self._set_busy(False, "Run cancelled by user.")
+                    self._results_tab.append_log("[gui] Run cancelled by user.")
                 elif kind == "run_done":
                     self._handle_run_done(item[1], item[2], item[3])
         except queue.Empty:
@@ -516,9 +668,15 @@ class HPNetworkGUI:
                 self._results_tab.append_log(str(extra))
             self._set_status(f"Run failed: {payload}")
             if self._show_dialogs:
+                try:
+                    self._root.lift()
+                except Exception:
+                    pass
                 messagebox.showerror("HP-Network Error", str(payload), parent=self._root)
 
     def _on_close(self) -> None:
+        self._run_cancelled = True
+        self._terminate_active_proc()
         if self._poll_id is not None:
             try:
                 self._root.after_cancel(self._poll_id)

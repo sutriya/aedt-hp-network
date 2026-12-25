@@ -14,7 +14,9 @@ configuration normalization (``hp_toolkit.config``), CAD/NS resolution
 
 from __future__ import annotations
 
+import argparse
 import copy
+import json
 import os
 import sys
 import time
@@ -1035,6 +1037,7 @@ def run(
     eff_solve_only = bool(cfg.get("solve_only", False)) if solve_only is None else bool(solve_only)
     if eff_build_only and eff_solve_only:
         raise ValueError("Cannot enable both build_only and solve_only.")
+    get_calc_mode(cfg)
 
     eff_write_dir = resolve_write_dir(write_dir)
     log_path = os.path.join(eff_write_dir, "hp_network.log")
@@ -1069,26 +1072,70 @@ def _run_as_entry_script() -> bool:
     return __name__ in ("__main__", "<run_path>", "<string>")
 
 
-def main(config_name: str = "hp_config.json") -> None:
-    logger = get_logger()
-    logger.reset_file()
+def _parse_cli_args(argv: list[str] | None, default_config: str) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Ansys Icepak heat-pipe resistance network solver.")
+    parser.add_argument("--config", default=default_config, help="Path to JSON configuration file.")
+    parser.add_argument("--write-dir", default=None, help="Directory for logs and relative CSV outputs.")
+    parser.add_argument("--build-only", action="store_true", help="Only build networks without solving.")
+    parser.add_argument("--solve-only", action="store_true", help="Skip initial build; iterate existing networks.")
+    parser.add_argument("--iterations", type=int, default=None, help="Override max coupled iterations.")
+    parser.add_argument(
+        "--result-json",
+        default=None,
+        help="Optional path to write structured JSON run results for GUI subprocess coordination.",
+    )
+    args, _unknown = parser.parse_known_args(argv)
+    return args
 
-    cfg_path = config_name
+
+def _write_result_json(path: str | None, payload: dict[str, Any]) -> None:
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception as exc:
+        print(f"[hp_network] WARNING: could not write result JSON '{path}': {exc}", flush=True)
+
+
+def main(config_name: str = "hp_config.json", argv: list[str] | None = None) -> int:
+    args = _parse_cli_args(argv, default_config=config_name)
+    eff_write_dir = resolve_write_dir(args.write_dir)
+    log_path = os.path.join(eff_write_dir, "hp_network.log")
+    logger = get_logger()
+
+    cfg_path = args.config
     if not os.path.exists(cfg_path):
         alt = os.path.join(_script_dir(), cfg_path)
         if os.path.exists(alt):
             cfg_path = alt
 
-    log(f"[hp_network] starting, cwd={os.getcwd()}")
-    log(f"[hp_network] config resolves to: {os.path.abspath(cfg_path)}")
-    try:
-        cfg = load_config(cfg_path)
-        run(cfg)
-    except Exception as exc:
-        tb = traceback.format_exc()
-        log(f"[hp_network] FAILED: {exc}")
-        logger.append_raw("\n[hp_network] TRACEBACK:\n" + tb + "\n")
+    with logger.session(log_file=log_path):
+        logger.reset_file()
+        log(f"[hp_network] starting, cwd={os.getcwd()}")
+        log(f"[hp_network] config resolves to: {os.path.abspath(cfg_path)}")
+        try:
+            cfg = load_config(cfg_path)
+            rows = run(
+                cfg,
+                iterations=args.iterations,
+                build_only=(True if args.build_only else None),
+                solve_only=(True if args.solve_only else None),
+                write_dir=eff_write_dir,
+            )
+            _write_result_json(args.result_json, {"ok": True, "rows": rows})
+            return 0
+        except Exception as exc:
+            tb = traceback.format_exc()
+            log(f"[hp_network] FAILED: {exc}")
+            logger.append_raw("\n[hp_network] TRACEBACK:\n" + tb + "\n")
+            print(tb, flush=True)
+            _write_result_json(args.result_json, {"ok": False, "error": str(exc), "traceback": tb})
+            return 1
 
 
 if _run_as_entry_script():
-    main()
+    rc = main()
+    if rc:
+        sys.exit(rc)
