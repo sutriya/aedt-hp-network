@@ -528,6 +528,10 @@ class HPNetworkGUI:
                 env = os.environ.copy()
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
+                existing_pypath = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+                merged_pypath = list(dict.fromkeys([p for p in sys.path if p] + existing_pypath))
+                if merged_pypath:
+                    env["PYTHONPATH"] = os.pathsep.join(merged_pypath)
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
                 proc = subprocess.Popen(
