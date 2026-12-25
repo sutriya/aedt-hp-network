@@ -473,6 +473,11 @@ def delete_setup_if_exists(ipk, setup_name: str) -> bool:
     return False
 
 
+def _parse_variation_string(var_str: str) -> dict[str, str]:
+    """Parse an AEDT variation string like ``\"a='1' b='2'\"`` into a dict."""
+    return dict(re.findall(r"(\S+?)='([^']*)'", str(var_str or "")))
+
+
 def snapshot_nominal_variation(ipk) -> dict[str, str]:
     """Capture the exact nominal design-variable dict used by AEDT SolutionManager."""
     odesign = getattr(ipk, "odesign", None)
@@ -480,12 +485,29 @@ def snapshot_nominal_variation(ipk) -> dict[str, str]:
     if callable(get_nom):
         try:
             nom_str = str(get_nom() or "")
-            parsed = dict(re.findall(r"(\S+?)='([^']*)'", nom_str))
+            parsed = _parse_variation_string(nom_str)
             if parsed:
                 return parsed
         except Exception:
             pass
     return _get_design_variables(ipk)
+
+
+def get_solved_setup_variations(ipk, setup: str) -> list[dict[str, str]]:
+    """Return all valid already-solved variations for ``setup`` via ``osolution.GetAvailableVariations``.
+
+    Returns ``[]`` if ``setup`` has no solved variations or the API is unavailable.
+    """
+    osolution = getattr(ipk, "osolution", None)
+    get_avail = getattr(osolution, "GetAvailableVariations", None)
+    if not callable(get_avail):
+        return []
+    setup_sweep = _resolve_setup_sweep(ipk, setup)
+    try:
+        raw = list(get_avail(setup_sweep) or [])
+    except Exception:
+        return []
+    return [_parse_variation_string(str(v)) for v in raw]
 
 
 def _resolve_setup_sweep(ipk, setup: str) -> str:

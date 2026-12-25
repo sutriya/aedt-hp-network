@@ -52,6 +52,7 @@ from hp_toolkit.aedt_icepak import (  # noqa: E402
     build_empirical_network,
     delete_boundary_if_exists,
     delete_setup_if_exists,
+    get_solved_setup_variations,
     prepare_continuation_setup,
     read_2d_face_temps,
     read_section_temps,
@@ -887,12 +888,38 @@ def _run_with_ipk(
     prev_state: dict[str, dict] = {}
     baseline_flow_valid = False
     baseline_params: dict[str, str] = {}
+    reuse_solved_base_iter1 = False
     iter_setup_ready = False
     iter_setup_frozen = False
 
+    if solve_only:
+        solved_base_vars = get_solved_setup_variations(ipk, setup_name)
+        if solved_base_vars:
+            cur_nom = snapshot_nominal_variation(ipk)
+            matching_schema = [sv for sv in solved_base_vars if set(sv.keys()) == set(cur_nom.keys())]
+            matched_var = next((sv for sv in reversed(matching_schema) if sv == cur_nom), None)
+            if matched_var is not None:
+                baseline_params = dict(matched_var)
+                baseline_flow_valid = True
+                reuse_solved_base_iter1 = True
+                log(
+                    f"[solve-only] '{setup_name}' already has a valid solution for the current variation; "
+                    f"reusing solved baseline on iter 1 (no remesh)."
+                )
+            elif continue_from_previous and matching_schema:
+                baseline_params = dict(matching_schema[-1])
+                baseline_flow_valid = True
+                log(
+                    f"[solve-only] '{setup_name}' already has a solved baseline ({len(baseline_params)} var(s)); "
+                    f"restarting directly via '{iter_setup_name}' to preserve existing mesh & flow."
+                )
+
     for it in range(1, n_iter + 1):
         active_solve_setup = setup_name
-        if it == 1 or not continue_from_previous or not baseline_flow_valid:
+        if it == 1 and reuse_solved_base_iter1:
+            log(f"[iter {it}/{n_iter}] reusing existing solved {setup_name} (mesh & baseline preserved)")
+            iter_setup_ready = False
+        elif not continue_from_previous or not baseline_flow_valid:
             baseline_params = snapshot_nominal_variation(ipk)
             tag = "full Flow + Temperature baseline" if (it == 1 or not baseline_flow_valid) else "direct solve, mesh preserved"
             log(f"[iter {it}/{n_iter}] solving {setup_name} ({tag})")

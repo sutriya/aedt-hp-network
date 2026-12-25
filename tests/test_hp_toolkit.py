@@ -194,6 +194,7 @@ class _MockIcepak:
         self._oo_props: dict[str, dict[str, Any]] = {}
         self._setup_props: dict[str, dict[str, Any]] = {}
         self.field_summary_calls: list[tuple[str, dict | None]] = []
+        self.analyzed_setups: list[str] = []
         self._temp_c_by_ns = dict(temp_c_by_ns)
         self._solve_count = 0
 
@@ -236,6 +237,7 @@ class _MockIcepak:
 
     def analyze_setup(self, setup_name: str) -> bool:
         self._solve_count += 1
+        self.analyzed_setups.append(setup_name)
         return True
 
     def surface_temp_c(self, geom_name: str) -> float:
@@ -747,6 +749,73 @@ class TestContinuationSetup(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertIn("Unknown mode", payload["error"])
             self.assertIn("Traceback", payload["traceback"])
+
+    def test_solve_only_restart_reuses_solved_base_without_remeshing_setup1(self) -> None:
+        ipk = _MockIcepak(
+            ns_faces={"NS_EVAP_HP1": [1], "NS_ADIAB_HP1": [2], "NS_COND_HP1": [3]},
+            face_areas_mm2={1: 3200.0, 2: 4800.0, 3: 3200.0},
+            face_bodies={1: "HP1", 2: "HP1", 3: "HP1"},
+            temp_c_by_ns={"NS_EVAP_HP1": 65.0, "NS_ADIAB_HP1": 63.0, "NS_COND_HP1": 60.0},
+        )
+        cfg = {
+            "mode": "empirical",
+            "setup": "Setup1",
+            "initial_power": 25.0,
+            "convergence": {"n_max_iter": 4, "dT_tol": 0.5, "dQ_tol": 1.0, "rebuild_dT_min": 0.05},
+            "pipes": {
+                "HP1": {
+                    "dT_vs_Q": [[13.7, 3.05, 0.82], [27.4, 5.23, 1.51], [41.1, 27.37, 17.49]],
+                    "named_selections": {"evap": "NS_EVAP_HP1", "adiab": "NS_ADIAB_HP1", "cond": "NS_COND_HP1"},
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, build_only=True, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+
+        v1_str = " ".join(f"{k}='{v}'" for k, v in ipk._design_vars.items())
+
+        class _MockSolution:
+            def GetAvailableVariations(self, sweep: str) -> list[str]:
+                return [v1_str] if sweep == "Setup1 : SteadyState" else []
+
+        ipk.osolution = _MockSolution()
+
+        # Case A: current variation already matches Setup1's solved V1 -> skips analyze_setup("Setup1")
+        ipk.analyzed_setups.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, solve_only=True, iterations=1, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+        self.assertEqual(ipk.analyzed_setups, [])
+
+        # Case B: variables mutated to V2 -> skips Setup1 completely and restarts directly via Setup1_HP_Iter
+        for k in list(ipk._design_vars):
+            ipk._design_vars[k] = "2.500000e-01cel_per_w"
+        ipk.analyzed_setups.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, solve_only=True, iterations=1, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+        self.assertEqual(ipk.analyzed_setups, ["Setup1_HP_Iter"])
+        self.assertNotIn("Setup1", ipk.analyzed_setups)
+        args = self._edit_args_dict(ipk)
+        self.assertTrue(args["Frozen Flow Simulation"])
+
+    def test_ensure_named_selection_skips_delete_when_faces_unchanged(self) -> None:
+        from hp_toolkit.aedt_cad import _ensure_named_selection
+
+        class _TrackingEditor:
+            def __init__(self) -> None:
+                self.deleted: list = []
+
+            def Delete(self, arg: list) -> None:
+                self.deleted.append(arg)
+
+        ipk = _MockIcepak(
+            ns_faces={"NS_EVAP_HP1": [1, 2]},
+            face_areas_mm2={1: 1000.0, 2: 1000.0},
+            face_bodies={1: "HP1", 2: "HP1"},
+            temp_c_by_ns={},
+        )
+        ipk.oeditor = _TrackingEditor()
+        _ensure_named_selection(ipk, "NS_EVAP_HP1", [2, 1], existing_ns={"NS_EVAP_HP1"})
+        self.assertEqual(ipk.oeditor.deleted, [])
 
 
 class TestGUISmoke(unittest.TestCase):

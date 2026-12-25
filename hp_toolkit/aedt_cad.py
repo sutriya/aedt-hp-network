@@ -209,8 +209,17 @@ def _ensure_named_selection(
     face_ids: list[int],
     existing_ns: set[str] | None = None,
 ) -> None:
-    """Create (or replace if already present) a face Named Selection in AEDT."""
+    """Create a face Named Selection in AEDT, skipping edits if it already matches ``face_ids``."""
     known = existing_ns if existing_ns is not None else set(list_named_selections(ipk))
+    desired_ids = [int(x) for x in face_ids]
+    if name in known:
+        try:
+            current_ids = resolve_named_selection_faces(ipk, name)
+            if set(current_ids) == set(desired_ids):
+                return
+        except Exception:
+            pass
+
     oeditor = getattr(ipk, "oeditor", None) or getattr(getattr(ipk, "modeler", None), "oeditor", None)
 
     def _delete_existing() -> None:
@@ -228,10 +237,10 @@ def _ensure_named_selection(
         _delete_existing()
 
     try:
-        create_temp_face_selection(ipk, list(face_ids), name)
+        create_temp_face_selection(ipk, desired_ids, name)
     except Exception:
         _delete_existing()
-        create_temp_face_selection(ipk, list(face_ids), name)
+        create_temp_face_selection(ipk, desired_ids, name)
     known.add(name)
 
 
