@@ -504,6 +504,13 @@ def default_config() -> dict[str, Any]:
             "log": "results/iter_log.csv",
             "summary": "results/pipes_summary.csv",
         },
+        "mesh_refinement": {
+            "enabled": False,
+            "target": "objects",
+            "min_level": 1,
+            "max_level": 2,
+            "name": "_HP_Network_Mesh",
+        },
         "presets": {
             "cu_water_flat_12x4": {
                 "include_axial_adiabatic": True,

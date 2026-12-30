@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from hp_toolkit.aedt_cad import create_temp_face_selection, sanitize_var_token
-from hp_toolkit.config import log
+from hp_toolkit.config import log, normalize_mesh_refinement_config
 from hp_toolkit.physics import (
     HeatPipe2DResistance,
     HeatPipeResistance,
@@ -1043,3 +1043,191 @@ def read_2d_face_temps(
     for (hp_name, fid), temp_k in zip(keys, vals):
         out[hp_name][fid] = temp_k
     return out
+
+
+# ---------------------------------------------------------------------------
+# Icepak MLM mesh refinement & pre-mesh hollow-body diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _get_mesh_module(ipk):
+    """Return the native AEDT Icepak ``MeshRegion`` module if available."""
+    omesh = getattr(ipk, "omeshmodule", None)
+    if omesh is not None:
+        return omesh
+    mesh_obj = getattr(ipk, "mesh", None)
+    omesh = getattr(mesh_obj, "omeshmodule", None)
+    if omesh is not None:
+        return omesh
+    odesign = getattr(ipk, "odesign", None)
+    get_mod = getattr(odesign, "GetModule", None)
+    if callable(get_mod):
+        try:
+            return get_mod("MeshRegion")
+        except Exception:
+            return None
+    return None
+
+
+def mesh_operation_exists(ipk, op_name: str) -> bool:
+    """Return True if an Icepak mesh operation named ``op_name`` exists in the design."""
+    if not op_name:
+        return False
+    get_oo_nm = getattr(ipk, "get_oo_name", None)
+    if callable(get_oo_nm):
+        mesh_oo = _get_existing_design_child(ipk, "Mesh")
+        if mesh_oo is not None:
+            try:
+                if op_name in (get_oo_nm(mesh_oo) or []):
+                    return True
+            except Exception:
+                pass
+    omesh = _get_mesh_module(ipk)
+    if omesh is not None:
+        get_names = getattr(omesh, "GetMeshOperationNames", None)
+        if callable(get_names):
+            try:
+                if op_name in (get_names() or []):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def delete_mesh_operation_if_exists(ipk, op_name: str) -> bool:
+    """Delete an Icepak mesh operation by name via native ``omeshmodule.DeleteOp``."""
+    if not op_name or not mesh_operation_exists(ipk, op_name):
+        return False
+    omesh = _get_mesh_module(ipk)
+    if omesh is None:
+        return False
+    for method_name in ("DeleteOp", "DeleteMeshOperations"):
+        del_fn = getattr(omesh, method_name, None)
+        if callable(del_fn):
+            try:
+                del_fn([op_name])
+                return True
+            except Exception as exc:
+                log(f"  [warn] could not delete mesh operation '{op_name}': {exc}")
+                return False
+    return False
+
+
+def warn_if_pipes_solve_inside(ipk, object_names: list[str]) -> list[str]:
+    """Check owning 3D pipe bodies and warn if any have ``Solve Inside`` enabled.
+
+    In Icepak, Network BCs require hollow bodies (``Solve Inside = False``);
+    solving inside a pipe body causes ``Face ... of Network ... has mesh on both sides``.
+    """
+    solid_pipes: list[str] = []
+    modeler = getattr(ipk, "modeler", None)
+    if modeler is None:
+        return solid_pipes
+    for obj_name in object_names:
+        try:
+            obj = modeler[obj_name]
+        except Exception:
+            continue
+        if obj is not None and getattr(obj, "solve_inside", None) is True:
+            solid_pipes.append(obj_name)
+    if solid_pipes:
+        log(
+            f"[warn] Solve Inside is ENABLED on heat-pipe body/bodies {solid_pipes} — "
+            f"Icepak Network BCs require hollow bodies (Solve Inside = False), otherwise "
+            f"solver export fails with 'has mesh on both sides'."
+        )
+    return solid_pipes
+
+
+def apply_pipe_mesh_refinement(
+    ipk,
+    mesh_cfg: dict | None,
+    pipe_objects: list[str],
+    face_ids: list[int],
+) -> bool:
+    """Create, update, or remove a managed Icepak MLM mesh operation on pipes/faces.
+
+    Should be invoked only during Build (never in ``Solve Only``) so existing
+    meshes stay intact when continuing or restarting iterations.
+    """
+    norm = normalize_mesh_refinement_config(mesh_cfg)
+    op_name = norm["name"]
+    if not norm["enabled"]:
+        if delete_mesh_operation_if_exists(ipk, op_name):
+            log(f"  [mesh] removed managed mesh operation '{op_name}' (mesh_refinement disabled)")
+        return False
+
+    omesh = _get_mesh_module(ipk)
+    if omesh is None:
+        log("  [warn] mesh_refinement enabled, but Icepak MeshRegion module is unavailable; skipping.")
+        return False
+
+    assign_fn = getattr(omesh, "AssignMeshOperation", None)
+    edit_fn = getattr(omesh, "EditMeshOperation", None)
+    if not callable(assign_fn):
+        log("  [warn] mesh_refinement enabled, but AssignMeshOperation API is unavailable; skipping.")
+        return False
+
+    target = norm["target"]
+    min_level = norm["min_level"]
+    max_level = norm["max_level"]
+
+    if target == "faces":
+        target_items: list[Any] = sorted({int(f) for f in face_ids})
+        target_key = "Faces"
+    else:
+        target_items = list(pipe_objects)
+        target_key = "Objects"
+
+    if not target_items:
+        log(f"  [warn] mesh_refinement: no {target} resolved for active pipes; skipping.")
+        return False
+
+    primary_props: dict[str, Any] = {
+        "Enable": True,
+        "MaxLevel": str(max_level),
+        "MinLevel": str(min_level),
+        target_key: target_items,
+        "Local Mesh Parameters Enabled": False,
+        "Mesh Reuse Enabled": False,
+        "Mesh Object(s) Separately Enabled": False,
+    }
+    fallback_props: dict[str, Any] = {
+        "Enable": True,
+        "Level": str(max_level),
+        target_key: target_items,
+    }
+
+    def _push(props: dict[str, Any]) -> None:
+        arg: list[Any] = ["NAME:" + op_name]
+        _dict_to_aedt_arg(props, arg)
+        if mesh_operation_exists(ipk, op_name):
+            if callable(edit_fn):
+                try:
+                    edit_fn(op_name, arg)
+                    return
+                except Exception:
+                    delete_mesh_operation_if_exists(ipk, op_name)
+            else:
+                delete_mesh_operation_if_exists(ipk, op_name)
+        assign_fn(arg)
+
+    try:
+        _push(primary_props)
+    except Exception as exc:
+        log(
+            f"  [info] AssignMeshOperation with MinLevel/MaxLevel failed for '{op_name}' ({exc}); "
+            f"retrying with Level={max_level}."
+        )
+        try:
+            delete_mesh_operation_if_exists(ipk, op_name)
+            _push(fallback_props)
+        except Exception as exc2:
+            log(f"  [warn] could not apply mesh refinement '{op_name}': {exc2}")
+            return False
+
+    log(
+        f"  [mesh] applied MLM refinement '{op_name}' "
+        f"(target={target}, count={len(target_items)}, MinLevel={min_level}, MaxLevel={max_level})"
+    )
+    return True

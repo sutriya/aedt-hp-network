@@ -41,11 +41,13 @@ from hp_toolkit.aedt_cad import (  # noqa: E402
     attach_icepak,
     list_named_selections,
     resolve_2d_pipe_geometry,
+    resolve_owning_objects,
     resolve_pipe_geometry,
     split_bulk_2d_named_selections,
     split_bulk_named_selections,
 )
 from hp_toolkit.aedt_icepak import (  # noqa: E402
+    apply_pipe_mesh_refinement,
     boundary_exists,
     build_1d_network,
     build_2d_network,
@@ -57,6 +59,7 @@ from hp_toolkit.aedt_icepak import (  # noqa: E402
     read_2d_face_temps,
     read_section_temps,
     snapshot_nominal_variation,
+    warn_if_pipes_solve_inside,
     warn_if_stale_asol_semaphore,
 )
 from hp_toolkit.config import (  # noqa: E402
@@ -64,6 +67,7 @@ from hp_toolkit.config import (  # noqa: E402
     get_logger,
     load_config,
     log,
+    normalize_mesh_refinement_config,
     normalize_pipe_configs,
     resolve_out_path,
     resolve_write_dir,
@@ -88,6 +92,7 @@ from hp_toolkit.physics import (  # noqa: E402
 def validate_config(cfg: dict) -> tuple[str, dict[str, dict], list[str]]:
     """Validate config structure and physics models before attaching to AEDT."""
     mode = get_calc_mode(cfg)
+    normalize_mesh_refinement_config(cfg.get("mesh_refinement"))
     active_pipes, disabled_pipes = normalize_pipe_configs(cfg)
     for pcfg in active_pipes.values():
         if mode == "empirical":
@@ -268,12 +273,25 @@ class _Analytical1DMode(_TempDrivenModeBase):
 
     def resolve_geometry(self, ipk, solve_only: bool) -> None:
         claimed: dict[int, str] = {}
+        ns_cache = set(list_named_selections(ipk))
         for hp_name, pcfg in self._active_pipes.items():
             sec_areas, c_ns = resolve_pipe_geometry(
-                ipk, hp_name, pcfg, res=self._models[hp_name], claimed_faces=claimed
+                ipk,
+                hp_name,
+                pcfg,
+                res=self._models[hp_name],
+                claimed_faces=claimed,
+                existing_ns=ns_cache,
             )
             self._pipe_faces[hp_name] = sec_areas
             self._clean_ns_map[hp_name] = c_ns
+
+    def all_active_face_ids(self) -> list[int]:
+        out: list[int] = []
+        for sec_areas in self._pipe_faces.values():
+            for fdict in sec_areas.values():
+                out.extend(int(fid) for fid in fdict)
+        return out
 
     def _build_net(self, ipk, hp_name: str, t_eval: float):
         return build_1d_network(ipk, hp_name, self._pipe_faces[hp_name], self._models[hp_name], t_eval)
@@ -363,6 +381,12 @@ class _Face2DMode(_TempDrivenModeBase):
             self._pipe_faces[hp_name] = f_areas
             self._clean_ns_map[hp_name] = c_fns
 
+    def all_active_face_ids(self) -> list[int]:
+        out: list[int] = []
+        for fdict in self._pipe_faces.values():
+            out.extend(int(fid) for fid in fdict)
+        return out
+
     def _build_net(self, ipk, hp_name: str, t_eval: float):
         return build_2d_network(ipk, hp_name, self._pipe_faces[hp_name], self._models[hp_name], t_eval)
 
@@ -445,10 +469,25 @@ class _EmpiricalMode:
 
     def resolve_geometry(self, ipk, solve_only: bool) -> None:
         claimed: dict[int, str] = {}
+        ns_cache = set(list_named_selections(ipk))
         for hp_name, pcfg in self._active_pipes.items():
-            sec_areas, c_ns = resolve_pipe_geometry(ipk, hp_name, pcfg, res=None, claimed_faces=claimed)
+            sec_areas, c_ns = resolve_pipe_geometry(
+                ipk,
+                hp_name,
+                pcfg,
+                res=None,
+                claimed_faces=claimed,
+                existing_ns=ns_cache,
+            )
             self._pipe_faces[hp_name] = sec_areas
             self._clean_ns_map[hp_name] = c_ns
+
+    def all_active_face_ids(self) -> list[int]:
+        out: list[int] = []
+        for sec_areas in self._pipe_faces.values():
+            for fdict in sec_areas.values():
+                out.extend(int(fid) for fid in fdict)
+        return out
 
     def probe_existing(self, ipk) -> tuple[list[str], list[str]]:
         param_pipes: list[str] = []
@@ -862,6 +901,15 @@ def _run_with_ipk(
     else:
         log(f"[build] configuring {len(active_pipes)} active network(s) ({mode} mode)")
         handler.build_initial(ipk)
+        all_face_ids = handler.all_active_face_ids()
+        pipe_objects = resolve_owning_objects(ipk, all_face_ids)
+        warn_if_pipes_solve_inside(ipk, pipe_objects)
+        apply_pipe_mesh_refinement(
+            ipk,
+            cfg.get("mesh_refinement"),
+            pipe_objects=pipe_objects,
+            face_ids=all_face_ids,
+        )
 
     if build_only:
         if save_project_on_finish:

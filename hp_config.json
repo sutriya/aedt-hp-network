@@ -36,6 +36,14 @@
     "summary": "results/pipes_summary.csv"
   },
 
+  "mesh_refinement": {
+    "enabled": false,
+    "target": "objects",
+    "min_level": 1,
+    "max_level": 2,
+    "name": "_HP_Network_Mesh"
+  },
+
   "presets": {
     "cu_water_round": {
       "include_axial_adiabatic": true,

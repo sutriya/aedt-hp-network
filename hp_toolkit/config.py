@@ -19,6 +19,47 @@ from typing import Callable, Iterator
 from hp_toolkit.physics import to_kelvin
 
 
+DEFAULT_PIPE_MESH_OP_NAME = "_HP_Network_Mesh"
+
+
+def normalize_mesh_refinement_config(raw: dict | None) -> dict:
+    """Validate and normalize optional ``mesh_refinement`` settings for Icepak MLM."""
+    cfg = raw if isinstance(raw, dict) else {}
+    enabled = bool(cfg.get("enabled", False))
+    target = str(cfg.get("target") or "objects").strip().lower()
+    if target not in ("objects", "faces"):
+        raise ValueError(
+            f"mesh_refinement.target must be 'objects' or 'faces', got {target!r}"
+        )
+    raw_min = cfg.get("min_level", 1)
+    raw_max = cfg.get("max_level", 2)
+    if isinstance(raw_min, bool) or isinstance(raw_max, bool):
+        raise ValueError("mesh_refinement.min_level and max_level must be integers.")
+    try:
+        min_level = int(float(str(raw_min).strip()))
+        max_level = int(float(str(raw_max).strip()))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"mesh_refinement.min_level and max_level must be integers, got ({raw_min!r}, {raw_max!r})"
+        ) from exc
+    if min_level < 0 or max_level < 0 or min_level > 5 or max_level > 5:
+        raise ValueError(
+            f"mesh_refinement levels must be in [0, 5], got min={min_level}, max={max_level}"
+        )
+    if min_level > max_level:
+        raise ValueError(
+            f"mesh_refinement.min_level ({min_level}) cannot exceed max_level ({max_level})"
+        )
+    name = str(cfg.get("name") or DEFAULT_PIPE_MESH_OP_NAME).strip() or DEFAULT_PIPE_MESH_OP_NAME
+    return {
+        "enabled": enabled,
+        "target": target,
+        "min_level": min_level,
+        "max_level": max_level,
+        "name": name,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Filesystem paths & scoped runtime logging
 # ---------------------------------------------------------------------------

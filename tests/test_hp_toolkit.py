@@ -137,6 +137,38 @@ class _MockBoundaryModule:
             self._boundaries.pop(name, None)
 
 
+class _MockMeshModule:
+    """Minimal Icepak ``MeshRegion`` module stub recording Assign/Edit/Delete mesh ops."""
+
+    def __init__(self, fail_min_max: bool = False) -> None:
+        self.fail_min_max = fail_min_max
+        self.ops: dict[str, list] = {}
+        self.assign_calls: list[list] = []
+        self.edit_calls: list[tuple[str, list]] = []
+        self.delete_calls: list[list[str]] = []
+
+    def GetMeshOperationNames(self) -> list[str]:
+        return list(self.ops.keys())
+
+    def AssignMeshOperation(self, arg: list) -> None:
+        if self.fail_min_max and "MaxLevel:=" in arg:
+            raise RuntimeError("legacy AEDT rejects MaxLevel")
+        name = str(arg[0]).removeprefix("NAME:")
+        self.ops[name] = list(arg)
+        self.assign_calls.append(list(arg))
+
+    def EditMeshOperation(self, name: str, arg: list) -> None:
+        if self.fail_min_max and "MaxLevel:=" in arg:
+            raise RuntimeError("legacy AEDT rejects MaxLevel")
+        self.ops[name] = list(arg)
+        self.edit_calls.append((name, list(arg)))
+
+    def DeleteOp(self, names: list[str]) -> None:
+        self.delete_calls.append(list(names))
+        for nm in names:
+            self.ops.pop(nm, None)
+
+
 class _MockAnalysisModule:
     """Minimal ``oanalysis`` stub: Copy/Paste/Rename/Edit of setups backed by ``ipk.setup_names``."""
 
@@ -503,9 +535,8 @@ class TestContinuationSetup(unittest.TestCase):
             temp_c_by_ns={},
         )
 
-    def _edit_args_dict(self, ipk: _MockIcepak) -> dict[str, Any]:
-        raw = ipk.oanalysis.last_edit_args
-        self.assertIsNotNone(raw)
+    @staticmethod
+    def _args_to_dict(raw: list) -> dict[str, Any]:
         parsed: dict[str, Any] = {}
         idx = 1
         while idx < len(raw):
@@ -516,6 +547,11 @@ class TestContinuationSetup(unittest.TestCase):
             else:
                 idx += 1
         return parsed
+
+    def _edit_args_dict(self, ipk: _MockIcepak) -> dict[str, Any]:
+        raw = ipk.oanalysis.last_edit_args
+        self.assertIsNotNone(raw)
+        return self._args_to_dict(raw)
 
     def test_criteria_from_config_without_base_copy(self) -> None:
         ipk = self._mk_ipk()
@@ -816,6 +852,148 @@ class TestContinuationSetup(unittest.TestCase):
         ipk.oeditor = _TrackingEditor()
         _ensure_named_selection(ipk, "NS_EVAP_HP1", [2, 1], existing_ns={"NS_EVAP_HP1"})
         self.assertEqual(ipk.oeditor.deleted, [])
+
+    def test_auto_adiab_skips_missing_ns_without_probing_oeditor(self) -> None:
+        probed: list[str] = []
+
+        class _StrictEditor:
+            def GetEntityIDsContainedByNamedSelection(self, name: str):
+                probed.append(name)
+                raise RuntimeError(f"Named selection '{name}' not found")
+
+        ipk = _MockIcepak(
+            ns_faces={"NS_EVAP_HP1": [1], "NS_COND_HP1": [3]},
+            face_areas_mm2={1: 3200.0, 3: 3200.0},
+            face_bodies={1: "pipes_HP1", 3: "pipes_HP1"},
+            temp_c_by_ns={"NS_EVAP_HP1": 65.0, "NS_COND_HP1": 60.0},
+        )
+        ipk.oeditor = _StrictEditor()
+        cfg = {
+            "mode": "empirical",
+            "setup": "Setup1",
+            "initial_power": 25.0,
+            "ns_pattern": "NS_{SEC}_{PIPE}",
+            "pipes": {
+                "HP1": {
+                    "dT_vs_Q": [[13.7, 3.05, 0.82], [27.4, 5.23, 1.51], [41.1, 27.37, 17.49]],
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, build_only=True, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+        self.assertEqual(probed, [])
+
+    def test_mesh_refinement_build_update_faces_fallback_and_solve_only_untouched(self) -> None:
+        from hp_toolkit.aedt_icepak import apply_pipe_mesh_refinement, warn_if_pipes_solve_inside
+
+        ipk = _MockIcepak(
+            ns_faces={"NS_EVAP_HP1": [10], "NS_COND_HP1": [30]},
+            face_areas_mm2={10: 3200.0, 30: 3200.0},
+            face_bodies={10: "pipes_HP1", 30: "pipes_HP1"},
+            temp_c_by_ns={"NS_EVAP_HP1": 65.0, "NS_COND_HP1": 60.0},
+        )
+        ipk.omeshmodule = _MockMeshModule()
+        cfg = {
+            "mode": "empirical",
+            "setup": "Setup1",
+            "initial_power": 25.0,
+            "mesh_refinement": {
+                "enabled": True,
+                "target": "objects",
+                "min_level": 1,
+                "max_level": 3,
+                "name": "_HP_Network_Mesh",
+            },
+            "pipes": {
+                "HP1": {
+                    "dT_vs_Q": [[13.7, 3.05, 0.82], [27.4, 5.23, 1.51], [41.1, 27.37, 17.49]],
+                    "named_selections": {"evap": "NS_EVAP_HP1", "cond": "NS_COND_HP1"},
+                }
+            },
+        }
+        # 1) Build Only creates managed MLM Mesh Operation on owning 3D pipe objects
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, build_only=True, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+        self.assertEqual(len(ipk.omeshmodule.assign_calls), 1)
+        args_d = self._args_to_dict(ipk.omeshmodule.ops["_HP_Network_Mesh"])
+        self.assertEqual(args_d["Objects"], ["pipes_HP1"])
+        self.assertEqual(args_d["MinLevel"], "1")
+        self.assertEqual(args_d["MaxLevel"], "3")
+        self.assertFalse(args_d["Local Mesh Parameters Enabled"])
+
+        # 2) Re-building edits existing operation in place (with target='faces')
+        cfg["mesh_refinement"]["target"] = "faces"
+        cfg["mesh_refinement"]["min_level"] = 2
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, build_only=True, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+        self.assertEqual(len(ipk.omeshmodule.edit_calls), 1)
+        args_f = self._args_to_dict(ipk.omeshmodule.ops["_HP_Network_Mesh"])
+        self.assertEqual(args_f["Faces"], [10, 30])
+        self.assertEqual(args_f["MinLevel"], "2")
+
+        # 3) Solve Only NEVER touches mesh operations (preserves mesh)
+        n_assign = len(ipk.omeshmodule.assign_calls)
+        n_edit = len(ipk.omeshmodule.edit_calls)
+        n_del = len(ipk.omeshmodule.delete_calls)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, solve_only=True, iterations=1, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+        self.assertEqual(len(ipk.omeshmodule.assign_calls), n_assign)
+        self.assertEqual(len(ipk.omeshmodule.edit_calls), n_edit)
+        self.assertEqual(len(ipk.omeshmodule.delete_calls), n_del)
+
+        # 4) Disabling mesh_refinement on Build cleans up the managed operation
+        cfg["mesh_refinement"]["enabled"] = False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hp_solver.run(cfg, build_only=True, ipk=ipk, write_dir=tmpdir, sleep_fn=lambda _: None)
+        self.assertEqual(ipk.omeshmodule.delete_calls, [["_HP_Network_Mesh"]])
+        self.assertNotIn("_HP_Network_Mesh", ipk.omeshmodule.ops)
+
+        # 5) Legacy fallback to Level when MinLevel/MaxLevel is rejected
+        ipk.omeshmodule = _MockMeshModule(fail_min_max=True)
+        ok = apply_pipe_mesh_refinement(
+            ipk,
+            {"enabled": True, "target": "objects", "min_level": 1, "max_level": 2},
+            pipe_objects=["pipes_HP1"],
+            face_ids=[10, 30],
+        )
+        self.assertTrue(ok)
+        args_fb = self._args_to_dict(ipk.omeshmodule.ops["_HP_Network_Mesh"])
+        self.assertEqual(args_fb["Level"], "2")
+        self.assertEqual(args_fb["Objects"], ["pipes_HP1"])
+
+        # 6) Solve Inside warning flags solid pipe bodies and stays quiet for hollow ones
+        class _SolidObj:
+            solve_inside = True
+
+        class _HollowObj:
+            solve_inside = False
+
+        ipk.modeler = {"pipes_HP1": _SolidObj(), "pipes_HP2": _HollowObj()}
+        self.assertEqual(warn_if_pipes_solve_inside(ipk, ["pipes_HP1", "pipes_HP2"]), ["pipes_HP1"])
+
+    def test_mesh_refinement_config_validation(self) -> None:
+        base_cfg = {
+            "mode": "empirical",
+            "pipes": {
+                "HP1": {"dT_vs_Q": [[10.0, 2.0], [20.0, 4.0]]},
+            },
+        }
+        bad_target = dict(base_cfg, mesh_refinement={"enabled": True, "target": "edges"})
+        with self.assertRaises(ValueError):
+            hp_solver.validate_config(bad_target)
+
+        bad_order = dict(base_cfg, mesh_refinement={"enabled": True, "min_level": 3, "max_level": 2})
+        with self.assertRaises(ValueError):
+            hp_solver.validate_config(bad_order)
+
+        bad_range = dict(base_cfg, mesh_refinement={"enabled": True, "min_level": 0, "max_level": 6})
+        with self.assertRaises(ValueError):
+            hp_solver.validate_config(bad_range)
+
+        good_cfg = dict(base_cfg, mesh_refinement={"enabled": True, "target": "objects", "min_level": 1, "max_level": 3})
+        mode, active, _ = hp_solver.validate_config(good_cfg)
+        self.assertEqual(mode, "empirical")
+        self.assertIn("HP1", active)
 
 
 class TestGUISmoke(unittest.TestCase):

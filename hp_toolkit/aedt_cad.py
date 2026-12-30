@@ -371,6 +371,7 @@ def resolve_pipe_geometry(
     cfg: dict,
     res: HeatPipeResistance | None = None,
     claimed_faces: dict[int, str] | None = None,
+    existing_ns: set[str] | None = None,
 ) -> tuple[dict[str, dict[int, float]], dict[str, str | None]]:
     """Resolve and validate 1D/empirical face IDs and areas [m^2] once per pipe."""
     ns = cfg["named_selections"]
@@ -379,14 +380,22 @@ def resolve_pipe_geometry(
     evap_ids = resolve_named_selection_faces(ipk, ns["evap"])
     cond_ids = resolve_named_selection_faces(ipk, ns["cond"])
     adiab_ids: list[int] = []
-    if ns.get("adiab"):
-        try:
-            adiab_ids = resolve_named_selection_faces(ipk, ns["adiab"])
-        except ValueError:
-            if auto_adiab:
-                adiab_ids = []
-            else:
-                raise
+    adiab_spec = ns.get("adiab")
+    if adiab_spec:
+        skip_missing_auto = (
+            auto_adiab
+            and isinstance(adiab_spec, str)
+            and existing_ns is not None
+            and adiab_spec.strip() not in existing_ns
+        )
+        if not skip_missing_auto:
+            try:
+                adiab_ids = resolve_named_selection_faces(ipk, adiab_spec)
+            except ValueError:
+                if auto_adiab:
+                    adiab_ids = []
+                else:
+                    raise
 
     evap_areas = _resolve_valid_face_areas(ipk, evap_ids, hp_name, "evap")
     cond_areas = _resolve_valid_face_areas(ipk, cond_ids, hp_name, "cond")
@@ -497,12 +506,20 @@ def resolve_2d_pipe_geometry(
     ns = cfg.get("named_selections") or {}
     pairs: list[tuple[int, str | None]] = []
 
+    ns_cache = existing_ns if existing_ns is not None else set(list_named_selections(ipk))
     if ns.get("faces") is not None and ns.get("faces") != "" and ns.get("faces") != []:
         pairs.extend(_resolve_2d_face_spec(ipk, ns["faces"]))
     else:
         for sec in ("evap", "adiab", "cond"):
             raw_sec = ns.get(sec)
             if raw_sec is None or raw_sec == "" or raw_sec == []:
+                continue
+            if (
+                sec == "adiab"
+                and bool(cfg.get("_auto_adiab", False))
+                and isinstance(raw_sec, str)
+                and raw_sec.strip() not in ns_cache
+            ):
                 continue
             try:
                 pairs.extend(_resolve_2d_face_spec(ipk, raw_sec))
@@ -536,7 +553,6 @@ def resolve_2d_pipe_geometry(
                 )
             claimed_faces[fid] = f"{hp_name}/2d_faces"
 
-    ns_cache = existing_ns if existing_ns is not None else set(list_named_selections(ipk))
     clean_face_ns: dict[int, str | None] = {}
     hp_tok = sanitize_var_token(hp_name)
     for fid in face_areas:
@@ -596,6 +612,19 @@ def _get_object_name_by_face_id(ipk, face_id: int) -> str:
             pass
 
     raise ValueError(f"Could not determine owning body/object name for face ID {fid}.")
+
+
+def resolve_owning_objects(ipk, face_ids: list[int]) -> list[str]:
+    """Return naturally sorted unique 3D body names owning ``face_ids`` (best-effort)."""
+    seen: set[str] = set()
+    for fid in face_ids:
+        try:
+            name = _get_object_name_by_face_id(ipk, int(fid))
+            if name:
+                seen.add(name)
+        except Exception:
+            continue
+    return sorted(seen, key=_natural_sort_key)
 
 
 def split_bulk_named_selections(

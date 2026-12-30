@@ -45,6 +45,11 @@ class SolverTab:
         self._var_conv_tdr = tk.StringVar(value="")
         self._var_conv_sdr = tk.StringVar(value="")
         self._var_conv_do = tk.StringVar(value="")
+        self._var_mesh_enabled = tk.BooleanVar(value=False)
+        self._var_mesh_target = tk.StringVar(value="objects")
+        self._var_mesh_min_level = tk.StringVar(value="1")
+        self._var_mesh_max_level = tk.StringVar(value="2")
+        self._var_mesh_op_name = tk.StringVar(value="_HP_Network_Mesh")
         self._var_out_log = tk.StringVar(value="results/iter_log.csv")
         self._var_out_summary = tk.StringVar(value="results/pipes_summary.csv")
         self._var_save_project = tk.BooleanVar(value=False)
@@ -182,8 +187,55 @@ class SolverTab:
             style="PyAEDT.TCheckbutton",
         ).grid(row=split_idx, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
+        grp_mesh = ttk.LabelFrame(
+            self._parent,
+            text="Pipe Mesh Refinement (Icepak MLM, Build Only / Build & Solve)",
+            style="PyAEDT.TLabelframe",
+            padding=10,
+        )
+        grp_mesh.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        grp_mesh.grid_columnconfigure(1, weight=1)
+        grp_mesh.grid_columnconfigure(3, weight=1)
+
+        ttk.Checkbutton(
+            grp_mesh,
+            text="Apply MLM mesh refinement to heat pipes on Build (untouched in Solve Only)",
+            variable=self._var_mesh_enabled,
+            style="PyAEDT.TCheckbutton",
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
+        ttk.Label(grp_mesh, text="Target:", style="PyAEDT.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            grp_mesh,
+            textvariable=self._var_mesh_target,
+            values=["objects", "faces"],
+            state="readonly",
+            style="PyAEDT.TCombobox",
+        ).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=3)
+
+        ttk.Label(grp_mesh, text="Op Name:", style="PyAEDT.TLabel").grid(
+            row=1, column=2, sticky="w", padx=(16, 0), pady=3
+        )
+        ttk.Entry(grp_mesh, textvariable=self._var_mesh_op_name, style="PyAEDT.TEntry").grid(
+            row=1, column=3, sticky="ew", padx=(8, 0), pady=3
+        )
+
+        ttk.Label(grp_mesh, text="MLM Min Level (0-5):", style="PyAEDT.TLabel").grid(
+            row=2, column=0, sticky="w", pady=3
+        )
+        ttk.Entry(grp_mesh, textvariable=self._var_mesh_min_level, style="PyAEDT.TEntry").grid(
+            row=2, column=1, sticky="ew", padx=(8, 0), pady=3
+        )
+
+        ttk.Label(grp_mesh, text="MLM Max Level (0-5):", style="PyAEDT.TLabel").grid(
+            row=2, column=2, sticky="w", padx=(16, 0), pady=3
+        )
+        ttk.Entry(grp_mesh, textvariable=self._var_mesh_max_level, style="PyAEDT.TEntry").grid(
+            row=2, column=3, sticky="ew", padx=(8, 0), pady=3
+        )
+
         grp_out = ttk.LabelFrame(self._parent, text="CSV Outputs", style="PyAEDT.TLabelframe", padding=10)
-        grp_out.grid(row=2, column=0, columnspan=2, sticky="ew")
+        grp_out.grid(row=3, column=0, columnspan=2, sticky="ew")
         grp_out.grid_columnconfigure(1, weight=1)
 
         ttk.Label(grp_out, text="Iteration Log CSV:", style="PyAEDT.TLabel").grid(row=0, column=0, sticky="w", pady=4)
@@ -227,6 +279,14 @@ class SolverTab:
             self._var_out_log.set(str(out.get("log", "results/iter_log.csv")))
             self._var_out_summary.set(str(out.get("summary", "results/pipes_summary.csv")))
             self._var_save_project.set(bool(cfg.get("save_project", False)))
+
+            mesh_cfg = cfg.get("mesh_refinement") or {}
+            self._var_mesh_enabled.set(bool(mesh_cfg.get("enabled", False)))
+            target_val = str(mesh_cfg.get("target") or "objects").strip().lower()
+            self._var_mesh_target.set(target_val if target_val in ("objects", "faces") else "objects")
+            self._var_mesh_min_level.set(str(mesh_cfg.get("min_level", 1)))
+            self._var_mesh_max_level.set(str(mesh_cfg.get("max_level", 2)))
+            self._var_mesh_op_name.set(str(mesh_cfg.get("name") or "_HP_Network_Mesh"))
         finally:
             self._loading = False
 
@@ -272,6 +332,22 @@ class SolverTab:
         out["log"] = self._var_out_log.get().strip() or "results/iter_log.csv"
         out["summary"] = self._var_out_summary.get().strip() or "results/pipes_summary.csv"
         cfg["save_project"] = bool(self._var_save_project.get())
+
+        min_lvl = int(float(self._var_mesh_min_level.get().strip() or 1))
+        max_lvl = int(float(self._var_mesh_max_level.get().strip() or 2))
+        if min_lvl < 0 or max_lvl < 0 or min_lvl > 5 or max_lvl > 5 or min_lvl > max_lvl:
+            raise ValueError(
+                f"Pipe Mesh Refinement levels must satisfy 0 <= min_level <= max_level <= 5 "
+                f"(got min={min_lvl}, max={max_lvl})."
+            )
+        target_val = self._var_mesh_target.get().strip().lower() or "objects"
+        cfg["mesh_refinement"] = {
+            "enabled": bool(self._var_mesh_enabled.get()),
+            "target": target_val if target_val in ("objects", "faces") else "objects",
+            "min_level": min_lvl,
+            "max_level": max_lvl,
+            "name": self._var_mesh_op_name.get().strip() or "_HP_Network_Mesh",
+        }
 
     def _convergence_criteria_specs(self) -> list[tuple[str, str, tk.StringVar]]:
         """Short AEDT criterion names paired with GUI labels and Tk entry variables."""
